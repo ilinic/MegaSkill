@@ -28,7 +28,13 @@ async function route(req:Request,env:Env):Promise<Response>{
   if(!authPaths.has(suffix)&&!/^\/callback\/(google|microsoft)$/.test(suffix))return new Response(null,{status:404});
   return auth.handler(req.method==="POST"&&req.body?new Request(req,{body:new Uint8Array(await readBytes(req,32768)).buffer}):req);
  }
- if(p==="/account"){await browserUser(req,auth);return page("account",env);}
+ if(p==="/account"&&req.method==="GET"){
+  try{await browserUser(req,auth);}catch(e){
+   if(e instanceof PublicError&&e.status===401)return new Response(null,{status:302,headers:{Location:base+"/sign-in","Cache-Control":"no-store"}});
+   throw e;
+  }
+  return page("account",env);
+ }
  if((p==="/api/pair"||p==="/api/revoke")&&req.method==="POST"){
   if(supplied!==base)throw new PublicError("ORIGIN_NOT_ALLOWED","Use account page.",403);
   const user=await browserUser(req,auth);

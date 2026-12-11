@@ -1,4 +1,5 @@
 # Windows per-user bootstrap. No admin privileges, no global software changes.
+param([switch]$StartOnly)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 Set-Location -LiteralPath $repo
@@ -37,6 +38,8 @@ $env:JAVA_HOME = $jdk
 $env:PATH = "$(Join-Path $jdk 'bin');$env:PATH"
 $javaw = Join-Path $jdk 'bin\javaw.exe'
 
+$jar = Join-Path $repo 'agent\target\megaskill.jar'
+if (-not $StartOnly -or -not (Test-Path -LiteralPath $jar)) {
 $maven = Get-Command mvn.cmd -ErrorAction SilentlyContinue
 if ($maven) { $mvn = $maven.Source } else {
     # Pinned Apache Maven distribution, official SHA-512, local cache only.
@@ -63,7 +66,7 @@ if ($maven) { $mvn = $maven.Source } else {
 Write-Host 'Building and testing MegaSkill...'
 & $mvn -B -f (Join-Path $repo 'agent\pom.xml') clean package
 if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit code $LASTEXITCODE" }
-$jar = Join-Path $repo 'agent\target\megaskill.jar'
+}
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
 # javaw has no console. DesktopTray owns the application lifecycle and log.
 Start-Process -FilePath $javaw -ArgumentList @('-jar', ('"' + $jar + '"'), '--desktop') -WorkingDirectory $repo
