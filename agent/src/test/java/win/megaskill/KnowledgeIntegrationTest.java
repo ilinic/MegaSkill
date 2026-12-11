@@ -35,6 +35,12 @@ class KnowledgeIntegrationTest {
   try(Knowledge k=new Knowledge(root,home)){
    awaitScan(k,t0);
    assertEquals(0,call(k,"get_status","{}").path("errors").asInt(),"no index errors, including Windows-1251 text");
+   // The folder watcher indexes a new file without any explicit scan request (fallback scan is 10 minutes away).
+   assertTrue(call(k,"get_status","{}").path("watching").asBoolean());
+   long tw=System.currentTimeMillis();
+   Files.writeString(skill.resolve("knowledge/watched.md"),"Альпаки живут в Андах и дают тёплую шерсть.");
+   awaitScan(k,tw);
+   assertEquals("knowledge/watched.md",paths(call(k,"search_knowledge","{\"skill\":\"demo\",\"query\":\"alpaca wool Andes\",\"top_k\":1}")).get(0));
    // Cross-lingual semantic retrieval: Russian document for an English question and vice versa.
    assertEquals("knowledge/bees.md",paths(call(k,"search_knowledge","{\"skill\":\"demo\",\"query\":\"how do honey bees tell others where flowers are\",\"top_k\":3}")).get(0));
    assertEquals("knowledge/rivers.txt",paths(call(k,"search_knowledge","{\"skill\":\"demo\",\"query\":\"самая длинная река Новой Зеландии\",\"top_k\":3}")).get(0));

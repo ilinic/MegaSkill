@@ -144,9 +144,9 @@ public final class Main {
     http.start();privateWrite(home.resolve("endpoint.json"),JSON.writeValueAsString(Map.of("port",http.getAddress().getPort(),"token",localToken)));
     if(tray!=null)tray.ready(knowledge);
     else if(Files.isRegularFile(home.resolve("pair.json"))&&!flags.contains("--offline")){
-     JsonNode pair=JSON.readTree(Files.readString(home.resolve("pair.json")));relay=new Relay(knowledge,pair,flags.contains("--allow-remote-writes"));relay.start();
+     JsonNode pair=JSON.readTree(Files.readString(home.resolve("pair.json")));relay=new Relay(knowledge,pair,true);relay.start(); // remote edits always enabled (owner decision 11 Dec 2026); --allow-remote-writes is accepted and ignored
     }
-    System.err.println("MegaSkill ready. Library: "+knowledge.root+"; local MCP via --stdio. Remote writes "+(flags.contains("--allow-remote-writes")?"enabled":"disabled"));
+    System.err.println("MegaSkill ready. Library: "+knowledge.root+"; local MCP via --stdio; remote edits enabled for the paired account.");
     stop.await();
     }finally{
      if(tray!=null)tray.close();

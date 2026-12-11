@@ -38,6 +38,11 @@ final class Knowledge implements AutoCloseable {
  // Fast scans trust unchanged size+mtime; a full SHA-256 reconciliation runs at startup, hourly and on explicit request.
  static final long FULL_SCAN_MS=60*60*1000L;
  static final int COMMIT_EVERY=64;
+ // Folder changes are picked up through the OS file watcher (debounced); a slow periodic scan remains as a safety net
+ // because watchers can miss events (overflow, network drives, cloud-sync folders).
+ static final long DEBOUNCE_MS=1500,FALLBACK_SCAN_MS=10*60*1000L,UNWATCHED_SCAN_MS=30_000L;
+ private volatile WatchService watcher;
+ private final java.util.concurrent.atomic.AtomicBoolean watchQueued=new java.util.concurrent.atomic.AtomicBoolean();
  private volatile long lastFullScan;
  private volatile boolean fullRequested;
  private volatile int errors;
@@ -48,7 +53,43 @@ final class Knowledge implements AutoCloseable {
   Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v1"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
-  worker.scheduleWithFixedDelay(this::scanSafely,0,30,TimeUnit.SECONDS);
+  boolean watching=startWatcher();
+  worker.scheduleWithFixedDelay(this::scanSafely,0,watching?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS,TimeUnit.MILLISECONDS);
+ }
+ boolean watching(){return watcher!=null;}
+ private static final WatchEvent.Kind<?>[] KINDS={StandardWatchEventKinds.ENTRY_CREATE,StandardWatchEventKinds.ENTRY_DELETE,StandardWatchEventKinds.ENTRY_MODIFY};
+ private boolean startWatcher(){
+  try{
+   WatchService ws=root.getFileSystem().newWatchService();boolean tree;
+   // Windows watches a whole tree natively; elsewhere register each directory and follow new ones.
+   try{root.register(ws,KINDS,com.sun.nio.file.ExtendedWatchEventModifier.FILE_TREE);tree=true;}
+   catch(UnsupportedOperationException|IllegalArgumentException e){registerTree(ws,root);tree=false;}
+   watcher=ws;boolean recursive=tree;
+   Thread t=new Thread(()->watchLoop(ws,recursive),"megaskill-watch");t.setDaemon(true);t.start();
+   return true;
+  }catch(Exception e){System.err.println("Folder watching unavailable ("+e.getClass().getSimpleName()+"); scanning every 30 s");return false;}
+ }
+ private static void registerTree(WatchService ws,Path start)throws IOException{
+  Files.walkFileTree(start,new SimpleFileVisitor<>(){@Override public FileVisitResult preVisitDirectory(Path d,BasicFileAttributes a)throws IOException{
+   if(!d.equals(start)&&d.getFileName().toString().startsWith("."))return FileVisitResult.SKIP_SUBTREE;d.register(ws,KINDS);return FileVisitResult.CONTINUE;}});
+ }
+ private void watchLoop(WatchService ws,boolean recursive){
+  try{
+   while(!closing){
+    WatchKey key=ws.take();
+    for(WatchEvent<?> ev:key.pollEvents()){
+     if(!recursive&&ev.kind()==StandardWatchEventKinds.ENTRY_CREATE&&ev.context() instanceof Path name){
+      Path p=((Path)key.watchable()).resolve(name);if(Files.isDirectory(p,LinkOption.NOFOLLOW_LINKS))try{registerTree(ws,p);}catch(IOException ignored){}
+     }
+    }
+    key.reset();scanSoon();
+   }
+  }catch(InterruptedException|ClosedWatchServiceException e){/* shutting down */}
+ }
+ /** Coalesces bursts of file events into one fast scan shortly after the last change. */
+ private void scanSoon(){
+  if(closing||!watchQueued.compareAndSet(false,true))return;
+  try{worker.schedule(()->{watchQueued.set(false);scanSafely();},DEBOUNCE_MS,TimeUnit.MILLISECONDS);}catch(RejectedExecutionException e){watchQueued.set(false);}
  }
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
  private boolean accepted(Path p){return TEXT.contains(ext(p))||BINARY.contains(ext(p));}
@@ -170,7 +211,7 @@ final class Knowledge implements AutoCloseable {
  Object call(String name,JsonNode a,boolean writable)throws Exception{
   Main.validate(name,a);
   switch(name){
-   case "get_status":return Map.of("indexing",scanning,"last_scan_ms",lastScan,"last_full_scan_ms",lastFullScan,"indexed_files",indexedFiles(),"errors",errors,"last_error",lastError,"embedding_model","multilingual-e5-small","remote_write_enabled",writable);
+   case "get_status":return Map.of("indexing",scanning,"last_scan_ms",lastScan,"last_full_scan_ms",lastFullScan,"indexed_files",indexedFiles(),"errors",errors,"last_error",lastError,"embedding_model","multilingual-e5-small","remote_write_enabled",writable,"watching",watching());
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -234,5 +275,5 @@ final class Knowledge implements AutoCloseable {
    return Map.of("skill",skill,"results",results,"indexing",scanning,"index_errors",errors);
   }finally{manager.release(s);}
  }
- public void close()throws Exception{closing=true;worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
+ public void close()throws Exception{closing=true;WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
 }

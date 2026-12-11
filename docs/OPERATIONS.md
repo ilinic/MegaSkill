@@ -49,7 +49,7 @@ Issuer metadata: https://megaskill.onmcp.run/.well-known/oauth-authorization-ser
 1. Fresh Windows clone, setup.bat; verify Java/Maven paths, actual model download/hash, tokenizer load, tray icon, no console after launch.
 2. Create a disposable test skill with SKILL.md and small Russian/English files. Check local STDIO initialize, list, get, search; compare meaningful retrieval.
 3. Create/replace/append/delete disposable text with expected_version; check stale version fails, changed/deleted chunks disappear and restart preserves index.
-4. Google sign-in, create device credential, pair from tray, check Connected. Use an authorized MCP host to call get_status, list and search. Verify write denied until opt-in. Test two accounts isolated, offline/reconnect and token revocation without touching real user knowledge.
+4. Google sign-in, create device credential, paste it in the MegaSkill window (left-click the tray icon), check Connected. Use an authorized MCP host to call get_status, list, search and a versioned write. Test two accounts isolated, offline/reconnect and token revocation without touching real user knowledge.
 5. Confirm exit frees singleton lock and local endpoint, next start uses cached data. Verify latest Cloudflare deployment and audit before public release.
 
 ## Troubleshooting

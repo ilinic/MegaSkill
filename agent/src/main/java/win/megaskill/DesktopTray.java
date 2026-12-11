@@ -1,36 +1,39 @@
 package win.megaskill;
 
 import java.awt.*;
+import java.awt.event.*;
 import java.awt.image.BufferedImage;
 import java.net.URI;
 import java.nio.file.*;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.*;
+import javax.swing.plaf.basic.BasicPopupMenuUI;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
  * System tray; the same JVM owns the index, MCP and gateway connection.
- * The menu is a Swing JPopupMenu, not an AWT PopupMenu: native AWT tray menus ignore Windows display scaling
- * (tiny text at 150-225%), while Swing scales with the JDK's HiDPI support and uses the Windows look and feel.
+ * Status is shown by the icon's dot colour and tooltip. The right-click menu is short (folder, window, exit);
+ * everything else (status details, device credential, account page, log) lives in the MegaSkill window,
+ * opened by a left click or from the menu.
+ * The menu is a Swing JPopupMenu with custom-painted, left-aligned items: native AWT tray menus ignore Windows
+ * display scaling (tiny text at 150-225%), and the Windows look and feel reserves an empty icon gutter.
  */
 final class DesktopTray implements AutoCloseable {
+ static final Color GREEN=new Color(64,204,119),AMBER=new Color(249,188,65),RED=new Color(239,92,85);
  private final Path home,root;
  private final boolean offline;
  private final Runnable exit;
  private final TrayIcon icon;
- private final JMenuItem status=new JMenuItem("Initializing model...");
- private final JMenuItem pair=new JMenuItem("Connect account...");
- private final JMenuItem scan=new JMenuItem("Scan knowledge now");
- private final JCheckBoxMenuItem writes;
  private final JPopupMenu menu=new JPopupMenu();
  // Invisible owner window: lets the popup take focus and close when the user clicks elsewhere.
  private final JDialog invoker=new JDialog((Frame)null);
  private final javax.swing.Timer timer;
+ private JFrame window;
+ private JLabel modelValue,indexValue,accountValue,message;
+ private JPasswordField credential;
  private volatile Knowledge knowledge;
  private volatile Relay relay;
  private volatile boolean closed;
- private boolean allowWrites;
  private String shown="";
 
  static DesktopTray open(Path home,Path root,java.util.List<String> flags,Runnable exit)throws Exception{
@@ -44,36 +47,53 @@ final class DesktopTray implements AutoCloseable {
  private DesktopTray(Path home,Path root,java.util.List<String> flags,Runnable exit)throws Exception{
   this.home=home;this.root=root;this.exit=exit;offline=flags.contains("--offline");
   Files.createDirectories(root);
-  Path settings=home.resolve("desktop.json");
-  if(Files.isRegularFile(settings))try{allowWrites=Main.JSON.readTree(Files.readString(settings)).path("allowRemoteWrites").asBoolean(false);}catch(Exception ignored){}
-  if(flags.contains("--allow-remote-writes"))allowWrites=true;
   try{UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());}catch(Exception ignored){}
-  writes=new JCheckBoxMenuItem("Allow remote edits",allowWrites);
-  writes.setEnabled(!offline);
-  status.setEnabled(false);menu.add(status);menu.addSeparator();
-  menu.add(item("Open knowledge folder",()->openPath(root)));
-  menu.add(item("Open account in browser",()->browse(Main.DEFAULT_GATEWAY+"/account")));
-  pair.setEnabled(false);pair.addActionListener(e->pair());menu.add(pair);
-  writes.addActionListener(e->changeWrites());menu.add(writes); // ActionListener: user clicks only, not programmatic setSelected
-  scan.setEnabled(false);scan.addActionListener(e->{Knowledge k=knowledge;if(k!=null&&!closed)k.requestScan(true);});menu.add(scan);
-  menu.add(item("Show status",this::showStatus));
-  menu.add(item("Open log",()->openPath(home.resolve("agent.log"))));
-  menu.addSeparator();menu.add(item("Exit",()->{status.setText("Stopping...");pair.setEnabled(false);scan.setEnabled(false);writes.setEnabled(false);exit.run();}));
+  menu.setUI(new BasicPopupMenuUI());menu.setBackground(Color.WHITE);
+  menu.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0xCCCCCC)),BorderFactory.createEmptyBorder(4,0,4,0)));
+  menu.add(new Item("Open knowledge folder",()->openPath(root)));
+  menu.add(new Item("Account and status...",this::showWindow));
+  menu.add(new Line());
+  menu.add(new Item("Exit",exit));
   invoker.setUndecorated(true);invoker.setType(Window.Type.UTILITY);invoker.setAlwaysOnTop(true);invoker.setSize(1,1);
   if(invoker.getGraphicsConfiguration().getDevice().isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.TRANSLUCENT))invoker.setOpacity(0f);
-  invoker.addWindowFocusListener(new java.awt.event.WindowAdapter(){@Override public void windowLostFocus(java.awt.event.WindowEvent e){menu.setVisible(false);}});
+  invoker.addWindowFocusListener(new WindowAdapter(){@Override public void windowLostFocus(WindowEvent e){menu.setVisible(false);}});
   menu.addPopupMenuListener(new javax.swing.event.PopupMenuListener(){
    public void popupMenuWillBecomeVisible(javax.swing.event.PopupMenuEvent e){}
    public void popupMenuWillBecomeInvisible(javax.swing.event.PopupMenuEvent e){invoker.setVisible(false);}
    public void popupMenuCanceled(javax.swing.event.PopupMenuEvent e){invoker.setVisible(false);}
   });
-  icon=new TrayIcon(image(Color.ORANGE),"MegaSkill - starting");
-  icon.setImageAutoSize(true);icon.addActionListener(e->showStatus());
-  icon.addMouseListener(new java.awt.event.MouseAdapter(){@Override public void mouseReleased(java.awt.event.MouseEvent e){if(e.isPopupTrigger()||e.getButton()==java.awt.event.MouseEvent.BUTTON3)showMenu(e.getX(),e.getY());}});
+  icon=new TrayIcon(image(AMBER),"MegaSkill - starting");
+  icon.setImageAutoSize(true);
+  icon.addMouseListener(new MouseAdapter(){@Override public void mouseReleased(MouseEvent e){
+   if(e.isPopupTrigger()||e.getButton()==MouseEvent.BUTTON3)showMenu(e.getX(),e.getY());
+   else if(e.getButton()==MouseEvent.BUTTON1)showWindow();
+  }});
   SystemTray.getSystemTray().add(icon);
   timer=new javax.swing.Timer(1500,e->refresh());timer.start();
+  // First run: the credential can be pasted while the model is still downloading; the relay starts once it is ready.
+  if(!offline&&!Files.isRegularFile(home.resolve("pair.json")))EventQueue.invokeLater(()->{browse(Main.DEFAULT_GATEWAY+"/account");showWindow();});
  }
- private JMenuItem item(String title,Runnable action){JMenuItem i=new JMenuItem(title);i.addActionListener(e->action.run());return i;}
+
+ /** Left-aligned menu item: no icon gutter, light highlight while armed, scales with the display. */
+ private static final class Item extends JMenuItem {
+  Item(String text,Runnable action){super(text);setOpaque(false);setBorderPainted(false);setFocusPainted(false);addActionListener(e->action.run());}
+  private int pad(){return getFontMetrics(getFont()).getHeight()/2+4;}
+  @Override public Dimension getPreferredSize(){FontMetrics fm=getFontMetrics(getFont());return new Dimension(fm.stringWidth(getText())+pad()*2+24,fm.getHeight()+pad());}
+  @Override protected void paintComponent(Graphics g0){
+   Graphics2D g=(Graphics2D)g0.create();
+   try{
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB);
+    if(getModel().isArmed()){g.setColor(new Color(0xE5F1FB));g.fillRect(2,0,getWidth()-4,getHeight());}
+    g.setFont(getFont());FontMetrics fm=g.getFontMetrics();g.setColor(isEnabled()?Color.BLACK:Color.GRAY);
+    g.drawString(getText(),pad(),(getHeight()-fm.getHeight())/2+fm.getAscent());
+   }finally{g.dispose();}
+  }
+ }
+ private static final class Line extends JComponent {
+  @Override public Dimension getPreferredSize(){return new Dimension(1,9);}
+  @Override protected void paintComponent(Graphics g){g.setColor(new Color(0xD7D7D7));g.fillRect(6,getHeight()/2,getWidth()-12,1);}
+ }
+
  /** x,y: screen point of the tray click. Opens above/left of it inside the work area (JPopupMenu alone may cover the taskbar). */
  private void showMenu(int x,int y){
   if(closed)return;
@@ -87,6 +107,7 @@ final class DesktopTray implements AutoCloseable {
   invoker.setLocation(px,py);invoker.setVisible(true);invoker.toFront();invoker.requestFocus();
   menu.show(invoker,0,0);
  }
+
  static BufferedImage image(Color state){
   BufferedImage b=new BufferedImage(32,32,BufferedImage.TYPE_INT_ARGB);
   Graphics2D g=b.createGraphics();
@@ -99,13 +120,11 @@ final class DesktopTray implements AutoCloseable {
   }finally{g.dispose();}
   return b;
  }
+
  void ready(Knowledge k){
   EventQueue.invokeLater(()->{
-   if(closed)return;knowledge=k;scan.setEnabled(true);pair.setEnabled(!offline);
-   if(!offline){
-    if(Files.isRegularFile(home.resolve("pair.json")))connect();
-    else {refresh();pair();}
-   }
+   if(closed)return;knowledge=k;
+   if(!offline&&Files.isRegularFile(home.resolve("pair.json")))connect();
    refresh();
   });
  }
@@ -114,49 +133,100 @@ final class DesktopTray implements AutoCloseable {
   if(relay!=null){relay.close();relay=null;}
   try{
    JsonNode cfg=Main.JSON.readTree(Files.readString(home.resolve("pair.json")));
-   relay=new Relay(knowledge,cfg,allowWrites);relay.start();
-  }catch(Exception e){error("Could not connect. Please pair the account again.");}
+   relay=new Relay(knowledge,cfg,true);relay.start(); // remote edits are always enabled (owner decision, 11 Dec 2026)
+  }catch(Exception e){showMessage("Could not read the saved credential. Paste a new one.",true);}
  }
- private void pair(){
-  if(closed||offline||knowledge==null)return;
-  browse(Main.DEFAULT_GATEWAY+"/account");
-  JPasswordField token=new JPasswordField(34);
-  JPanel p=new JPanel(new BorderLayout(0,8));
-  p.add(new JLabel("<html>Sign in in the browser, click <b>Create credential</b>,<br>then paste the credential here. Keep it private.</html>"),BorderLayout.NORTH);
-  p.add(token,BorderLayout.CENTER);
-  if(JOptionPane.showConfirmDialog(null,p,"Connect MegaSkill account",JOptionPane.OK_CANCEL_OPTION,JOptionPane.PLAIN_MESSAGE)!=JOptionPane.OK_OPTION){token.setText("");return;}
-  char[] raw=token.getPassword();token.setText("");
-  try{if(closed)return;Main.savePair(home,Main.DEFAULT_GATEWAY,new String(raw).trim());connect();refresh();}
-  catch(Exception e){error("Invalid credential or unable to save settings. Try Connect account again.");}
+
+ // ---- MegaSkill window -------------------------------------------------------------------------------
+ private void showWindow(){
+  if(closed)return;
+  if(window==null)buildWindow();
+  refresh();
+  window.setVisible(true);window.setState(Frame.NORMAL);window.toFront();window.requestFocus();
+  if(!offline&&relay==null)credential.requestFocusInWindow();
+ }
+ private void buildWindow(){
+  window=new JFrame("MegaSkill");window.setIconImage(image(GREEN));window.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
+  JPanel p=new JPanel(new GridBagLayout());p.setBorder(BorderFactory.createEmptyBorder(14,18,14,18));
+  GridBagConstraints c=new GridBagConstraints();c.anchor=GridBagConstraints.WEST;c.fill=GridBagConstraints.HORIZONTAL;c.insets=new Insets(3,0,3,12);
+  modelValue=new JLabel(" ");indexValue=new JLabel(" ");accountValue=new JLabel(" ");
+  int row=0;
+  row=field(p,c,row,"Model",modelValue);
+  row=field(p,c,row,"Library",new JLabel(root.toString()));
+  row=field(p,c,row,"Index",indexValue);
+  row=field(p,c,row,"Account",accountValue);
+  c.gridx=0;c.gridwidth=2;c.weightx=1;
+  c.gridy=row++;c.insets=new Insets(10,0,8,0);p.add(new JSeparator(),c);
+  c.insets=new Insets(3,0,3,0);
+  c.gridy=row++;p.add(new JLabel("<html>Sign in on the account page, click <b>Create credential</b>, paste it here and press Connect.<br>It is saved in the MegaSkill settings on this computer. Keep it private.</html>"),c);
+  credential=new JPasswordField(38);
+  JButton connect=new JButton("Connect");
+  connect.addActionListener(e->connectFromWindow());credential.addActionListener(e->connectFromWindow());
+  JPanel line=new JPanel(new BorderLayout(8,0));line.add(credential,BorderLayout.CENTER);line.add(connect,BorderLayout.EAST);
+  c.gridy=row++;p.add(line,c);
+  message=new JLabel(" ");c.gridy=row++;p.add(message,c);
+  JPanel buttons=new JPanel(new FlowLayout(FlowLayout.LEFT,0,0));
+  buttons.add(button("Open account page",()->browse(Main.DEFAULT_GATEWAY+"/account")));buttons.add(Box.createHorizontalStrut(8));
+  buttons.add(button("Open knowledge folder",()->openPath(root)));buttons.add(Box.createHorizontalStrut(8));
+  buttons.add(button("Open log",()->openPath(home.resolve("agent.log"))));
+  c.gridy=row++;c.insets=new Insets(10,0,0,0);p.add(buttons,c);
+  if(offline){credential.setEnabled(false);connect.setEnabled(false);}
+  window.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent e){credential.setText("");message.setText(" ");}});
+  window.setContentPane(p);window.pack();window.setMinimumSize(window.getSize());window.setLocationRelativeTo(null);
+ }
+ private static int field(JPanel p,GridBagConstraints c,int row,String name,JComponent value){
+  c.gridy=row;c.gridwidth=1;c.gridx=0;c.weightx=0;JLabel l=new JLabel(name);l.setForeground(Color.GRAY);p.add(l,c);
+  c.gridx=1;c.weightx=1;p.add(value,c);return row+1;
+ }
+ private static JButton button(String text,Runnable action){JButton b=new JButton(text);b.addActionListener(e->action.run());return b;}
+ private void connectFromWindow(){
+  char[] raw=credential.getPassword();credential.setText("");
+  try{
+   if(closed||offline)return;
+   Main.savePair(home,Main.DEFAULT_GATEWAY,new String(raw).trim());
+   if(knowledge!=null){connect();showMessage("Credential saved. Connecting...",false);}
+   else showMessage("Credential saved. MegaSkill connects as soon as the model has loaded.",false);
+   refresh();
+  }catch(IllegalArgumentException e){showMessage("This is not a valid credential. Copy it again from the account page.",true);}
+  catch(Exception e){showMessage("Could not save the credential ("+e.getClass().getSimpleName()+").",true);}
   finally{java.util.Arrays.fill(raw,'\0');}
  }
- private void changeWrites(){
-  if(closed)return;
-  boolean requested=writes.isSelected();
-  if(requested&&!allowWrites&&JOptionPane.showConfirmDialog(null,"Allow connected AI clients to create, edit and delete files inside the selected knowledge library?","Remote edits",JOptionPane.YES_NO_OPTION)!=JOptionPane.YES_OPTION){writes.setSelected(false);return;}
-  try{Main.privateWrite(home.resolve("desktop.json"),Main.JSON.writeValueAsString(Map.of("allowRemoteWrites",requested)));allowWrites=requested;Relay active=relay;if(active!=null)active.setWritable(requested);}
-  catch(Exception e){writes.setSelected(allowWrites);error("Could not save preference.");}
+ private void showMessage(String text,boolean problem){
+  if(window==null){if(problem)JOptionPane.showMessageDialog(null,text,"MegaSkill",JOptionPane.ERROR_MESSAGE);return;}
+  message.setForeground(problem?new Color(0xB00020):new Color(0x1E7B3A));message.setText(text);
  }
- private String connection(){Relay active=relay;return offline?"Local only":active==null?"Not paired":active.state();}
- private JsonNode indexStatus(){Knowledge k=knowledge;return k==null?Main.JSON.createObjectNode():Main.JSON.valueToTree(Main.invoke(k,"get_status",Main.JSON.createObjectNode(),allowWrites));}
+
+ // ---- status ------------------------------------------------------------------------------------------
+ private String connection(){Relay active=relay;return offline?"Local only":active==null?"Not connected":active.state();}
+ private JsonNode indexStatus(){Knowledge k=knowledge;return k==null?Main.JSON.createObjectNode():Main.JSON.valueToTree(Main.invoke(k,"get_status",Main.JSON.createObjectNode(),true));}
  private void refresh(){
   if(closed)return;
   JsonNode s=indexStatus();
-  String conn=connection(),state=knowledge==null?"Initializing model":s.path("indexing").asBoolean()?"Indexing":s.path("errors").asInt()>0?"Index errors":"Ready";
+  String conn=connection();
+  int errors=s.path("errors").asInt();
+  String state=knowledge==null?Embedder.progress():s.path("indexing").asBoolean()?"Indexing":errors>0?"Index errors":"Ready";
   String value=state+" | "+conn;
-  if(value.equals(shown))return;shown=value;status.setText(value);icon.setToolTip("MegaSkill - "+value);
-  icon.setImage(image(s.path("errors").asInt()>0?new Color(239,92,85):state.equals("Ready")&&(conn.equals("Connected")||offline)?new Color(64,204,119):new Color(249,188,65)));
+  if(!value.equals(shown)){
+   shown=value;icon.setToolTip("MegaSkill - "+value);
+   icon.setImage(image(errors>0||conn.startsWith("Credential refused")?RED:state.equals("Ready")&&(conn.equals("Connected")||offline)?GREEN:AMBER));
+  }
+  if(window==null)return;
+  modelValue.setText(knowledge==null?Embedder.progress():"Ready (multilingual-e5-small, on this computer)");
+  indexValue.setText(knowledge==null?"Waiting for the model":s.path("indexed_files").asInt()+" files, "+(s.path("indexing").asBoolean()?"indexing...":"up to date, watching for changes")+(errors>0?" | "+errors+" error(s): "+s.path("last_error").asText():""));
+  accountValue.setText(switch(conn){
+   case "Local only"->"Local only (started with --offline)";
+   case "Not connected"->"Not connected: paste a device credential below";
+   case "Credential refused - pair again"->"Credential refused: create a new one and paste it below";
+   default->conn;
+  });
+  accountValue.setForeground(conn.equals("Connected")?new Color(0x1E7B3A):conn.startsWith("Credential refused")?new Color(0xB00020):Color.BLACK);
+  if(window.getPreferredSize().width>window.getWidth())window.pack();
  }
- private void showStatus(){
-  JsonNode s=indexStatus();
-  JOptionPane.showMessageDialog(null,"Library: "+root+"\nGateway: "+connection()+"\nIndex: "+(knowledge==null?"Initializing":s.path("indexing").asBoolean()?"Scanning":"Idle")+"\nIndex errors: "+s.path("errors").asInt()+"\nRemote edits: "+(allowWrites&&!offline?"Enabled":"Disabled")+"\nLog: "+home.resolve("agent.log"),"MegaSkill",JOptionPane.INFORMATION_MESSAGE);
- }
- private void browse(String url){try{Desktop.getDesktop().browse(URI.create(url));}catch(Exception e){error("Open this URL in your browser: "+url);}}
- private void openPath(Path p){try{Desktop.getDesktop().open(p.toFile());}catch(Exception e){error("Cannot open "+p);}}
- private void error(String msg){JOptionPane.showMessageDialog(null,msg,"MegaSkill",JOptionPane.ERROR_MESSAGE);}
+ private void browse(String url){try{Desktop.getDesktop().browse(URI.create(url));}catch(Exception e){showMessage("Open this address in your browser: "+url,true);}}
+ private void openPath(Path p){try{Desktop.getDesktop().open(p.toFile());}catch(Exception e){showMessage("Cannot open "+p,true);}}
  @Override public synchronized void close(){
   if(closed)return;closed=true;
   if(relay!=null){relay.close();relay=null;}
-  EventQueue.invokeLater(()->{timer.stop();menu.setVisible(false);invoker.dispose();SystemTray.getSystemTray().remove(icon);});
+  EventQueue.invokeLater(()->{timer.stop();menu.setVisible(false);invoker.dispose();if(window!=null)window.dispose();SystemTray.getSystemTray().remove(icon);});
  }
 }
