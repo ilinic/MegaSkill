@@ -1,5 +1,51 @@
 # MegaSkill
-Local-first, scalable knowledge for AI agents. One native Java agent, one optional Cloudflare MCP gateway, no browser extension. Source-only MVP (0.1.0); build and live end-to-end validation required before production.
+
+**Give your AI skills a knowledge base that grows with every project.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Java 21+](https://img.shields.io/badge/Java-21%2B-orange)
+![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP-blue)
+![Local-first](https://img.shields.io/badge/Architecture-local--first-green)
+
+[Project website](https://megaskill.onmcp.run/) · [Quick start](#windows--one-step-setup) · [Architecture](docs/ARCHITECTURE.md) · [Agent handoff](AGENTS.md)
+
+## Why MegaSkill?
+
+An ordinary AI skill teaches an agent **how to work**. But as research accumulates, static instructions and supporting documents become increasingly difficult to navigate within a limited model context. Semantic retrieval is not built into the ordinary skill-file format.
+
+MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions in SKILL.md, collect research, manuals, decisions and lessons alongside them, and let your AI retrieve only the evidence relevant to its current task. Authorized agents can contribute new findings instead of starting from scratch in every session.
+
+| Conventional skill files | MegaSkill |
+| --- | --- |
+| Instructions and supporting files | Instructions plus an automatically indexed knowledge library |
+| Retrieval depends on the host and its file tools | Multilingual semantic vector search combined with keyword search |
+| Context limits constrain what can be read at once | Relevant excerpts retrieved on demand through MCP |
+| Knowledge maintained manually or with host-specific tools | Agents can add and update documents through versioned MCP tools |
+
+### Key capabilities
+
+- **Growing knowledge library:** no artificial total-corpus quota; actual capacity depends on hardware and index limits.
+- **Hybrid retrieval:** multilingual E5 embeddings, Lucene HNSW vector search and BM25 keyword search fused with reciprocal rank fusion.
+- **Local-first:** original documents and indexes live on your computer; embeddings run on the CPU without a paid vector database or embedding API key.
+- **Automatic indexing:** filesystem watching keeps the library synchronized with additions, edits and deletions.
+- **Reusable across AI clients:** local MCP over stdio or an optional OAuth-enabled Cloudflare gateway for remote MCP clients.
+- **Agent-maintained knowledge:** version-checked creation, editing and deletion of text documents.
+
+## How it works
+
+~~~mermaid
+flowchart LR
+    A[Local AI client] -->|MCP| B[Local Java agent]
+    C[Remote AI client] -->|OAuth / MCP| D[Cloudflare gateway]
+    D -->|Outbound relay| B
+    E[Local skill folders and documents] -->|Watch and index| B
+    B --> F[CPU embeddings + Lucene index]
+    F -->|Relevant excerpts| B
+~~~
+
+The gateway routes authorized requests to the local agent; it does not host the document corpus. Retrieved passages travel to the requesting AI, through the gateway for remote clients.
+
+**Project status:** early working implementation, version 0.1.0. Windows setup, local retrieval and a paired OpenAI MCP client have been exercised; broader interoperability, security and large-library benchmarks remain open. See [verified results and roadmap](docs/ROADMAP.md).
 
 ## Developer handoff
 Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
@@ -9,7 +55,7 @@ Clone this repository and double-click setup.bat, or run this single command fro
 ```
 git clone https://github.com/ilinic/MegaSkill.git && call MegaSkill\setup.bat
 ```
-Requires an installed JDK 21 or newer: JAVA_HOME, PATH or a JDK folder under %USERPROFILE%\.jdks (where IntelliJ IDEA downloads JDKs) is found automatically. The script uses installed Maven or downloads the pinned Apache Maven 3.9.11 ZIP with SHA-512 verification into local app data. It builds and tests locally, runs a packaged-JAR self-check (`--check`: multi-release Lucene, vector index, ONNX Runtime natives), starts javaw without a console (with the JDK Vector API module for faster HNSW search), and shows a system tray icon (DPI-aware Swing menu) while the model initializes. The first start opens the MegaSkill account page; sign in, create a device credential and paste it into the dialog. Cancel to use local MCP without pairing. Right-click the tray icon to open the library, connect/reconnect the account, enable remote edits, trigger indexing, view status or log, or exit. Remote edits require a one-time explicit opt-in and are saved locally. No separate GUI process, administrator privileges, Python, Docker or browser extension required. Use start_agent.bat without arguments for subsequent launches (no rebuild if the JAR exists). To update, exit the agent from the tray, pull changes and run setup.bat again; it will not rebuild over a running agent. CI checks PowerShell syntax and Java tests on Windows without packaging or opening an interactive desktop.
+Requires an installed JDK 21 or newer: JAVA_HOME, PATH or a JDK folder under %USERPROFILE%\.jdks (where IntelliJ IDEA downloads JDKs) is found automatically. The script uses installed Maven or downloads the pinned Apache Maven 3.9.11 ZIP with SHA-512 verification into local app data. It builds and tests locally, runs a packaged-JAR self-check (`--check`: multi-release Lucene, vector index, ONNX Runtime natives), starts javaw without a console (with the JDK Vector API module for faster HNSW search), and shows a system tray icon (DPI-aware Swing menu) while the model initializes. The first start opens the MegaSkill account page; sign in, create a device credential and paste it into the dialog. Cancel to use local MCP without pairing. Right-click the tray icon to open the knowledge folder, open Account and status, or exit. The MegaSkill window shows model download progress, indexing and account status, and provides account connection and log controls. Remote text edits are enabled for the paired OAuth-authorized account; connect only trusted clients. No separate GUI process, administrator privileges, Python, Docker or browser extension required. Use start_agent.bat without arguments for subsequent launches (no rebuild if the JAR exists). To update, exit the agent from the tray, pull changes and run setup.bat again; it will not rebuild over a running agent. CI checks PowerShell syntax and Java tests on Windows without packaging or opening an interactive desktop.
 
 ## Local use
 Requires Java 21+ and Maven 3.9+ to build. The first startup downloads a pinned, checksum-verified multilingual E5-small ONNX model and tokenizer; DJL may also fetch its native tokenizer library. No OpenAI API key. CPU embeddings, Lucene hybrid search (HNSW + BM25/RRF), Tika extraction and filesystem-based versioned writes. Originals stay in your chosen skill folder. Retrieved passages are sent to the requesting AI.
@@ -17,7 +63,7 @@ Requires Java 21+ and Maven 3.9+ to build. The first startup downloads a pinned,
 mvn -f agent/pom.xml clean package
 java -jar agent/target/megaskill.jar --serve --offline
 ```
-Set MEGASKILL_SKILLS to a library folder and MEGASKILL_HOME to a separate app-data directory if desired. Defaults are ~/Documents/MegaSkills and %LOCALAPPDATA%/MegaSkill (Windows) or ~/.megaskill. Each skill is a directory containing SKILL.md plus any nested knowledge files. The agent scans every 30 seconds and also schedules rescans after tool writes. Routine scans skip files whose size and modification time are unchanged; a full SHA-256 reconciliation runs at startup, every hour and from the tray's "Scan knowledge now", so edits that keep size and timestamp are still found. SHA-256 versions identify content; Lucene atomically replaces the corresponding document block, removes deleted sources, and commits in batches. Text files that are not UTF-8 (for example Windows-1251) are decoded by Tika's charset detection. Individual files have safety limits (128 MiB / 8 million extracted characters); total corpus is not artificially capped, but single-index Lucene capacity and hardware remain finite; sharding is a future task.
+Set MEGASKILL_SKILLS to a library folder and MEGASKILL_HOME to a separate app-data directory if desired. Defaults are ~/Documents/MegaSkills and %LOCALAPPDATA%/MegaSkill (Windows) or ~/.megaskill. Each skill is a directory containing SKILL.md plus any nested knowledge files. The agent watches the library recursively, debounces events for 1.5 seconds and schedules rescans after tool writes. A fallback scan runs every 10 minutes (every 30 seconds if watching is unavailable). Routine scans skip files whose size and modification time are unchanged; a full SHA-256 reconciliation runs at startup and every hour, so edits that keep size and timestamp are still found. SHA-256 versions identify content; Lucene atomically replaces the corresponding document block, removes deleted sources, and commits in batches. Text files that are not UTF-8 (for example Windows-1251) are decoded by Tika's charset detection. Individual files have safety limits (128 MiB / 8 million extracted characters); total corpus is not artificially capped, but single-index Lucene capacity and hardware remain finite; sharding is a future task.
 ```text
 MegaSkills/
   startup/
@@ -41,4 +87,4 @@ See [gateway deployment instructions](gateway/README.md). After deploy, sign in 
 list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. All returned paths are relative to the skill folder, exactly as tools accept them. Search returns path, hash, UTF-16 character offset in extracted text (not PDF page number) and `matched_by` (semantic and/or keyword). Queries longer than the 512-token model window are truncated for the semantic part. Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
 
 ## Status
-Initial source implementation; first Windows run, real-model retrieval and gateway handshake were verified on the owner's PC on 11 December 2026 (see [roadmap](docs/ROADMAP.md)). Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Windows desktop setup is source-based; native Windows tray and full remote-client compatibility require smoke testing. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
+Windows setup, real-model retrieval, file watching and gateway handshake were verified on the owner's PC on 11–12 December 2026. The owner also reported successful remote use from an OpenAI MCP client (see [roadmap](docs/ROADMAP.md)). Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Remaining tray interactions, remote security checks, additional client compatibility and large-library performance require further validation. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
