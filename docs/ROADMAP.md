@@ -1,21 +1,37 @@
 # Development status and next tasks
-Updated December 11, 2026, from repository and recorded deployment checks. No prior conversation required.
+Updated December 11, 2026, from repository, deployment checks and a local run on the owner's Windows PC. No prior conversation required.
 
 ## Verified baseline
-Code through a787644e35adee7043520ac1f2db3bb2054cf880: GitHub Actions run 48709037048 completed successfully in all three jobs (Linux Java, Windows Java + PowerShell syntax, Gateway). Four Java tests cover path/version validation, tool schema, pairing config and tray icon drawing; seven gateway contract tests. npm production and development audits passed; earlier run 48706558470 explicitly reported 0 npm vulnerabilities. This is not a comprehensive Maven vulnerability audit or a full security certification. Actual Cloudflare deployment and /health, Google account sign-in and OAuth metadata were confirmed in initial setup; verify latest deployed revision separately. No interactive Windows desktop or real ONNX retrieval smoke test completed here. No confirmed end-to-end ChatGPT/Claude/Codex remote connection.
+Code through a787644e35adee7043520ac1f2db3bb2054cf880: GitHub Actions run 48709037048 completed successfully in all three jobs (Linux Java, Windows Java + PowerShell syntax, Gateway). npm production and development audits passed. This is not a comprehensive Maven vulnerability audit or a full security certification.
+
+### Owner's Windows PC, 11 December 2026 (Windows 11 Pro, Amazon Corretto 21.0.13, Node 24.22, local run, not CI)
+| Check | Result |
+|---|---|
+| setup.ps1 Maven bootstrap | VERIFIED: pinned Apache Maven 3.9.11 downloaded, SHA-512 matched, clean package + tests passed |
+| First-run model download | VERIFIED: tokenizer.json and model_quantized.onnx (118 MB) downloaded and hash-checked |
+| First start | FAILED, then FIXED: shaded JAR lacked `Multi-Release: true` -> `LinkageError: MemorySegmentIndexInputProvider is missing` when opening the Lucene index; the process exited silently because main caught only Exception. Fixed manifest, startup dialog now also covers LinkageError, setup runs `--check` before launch |
+| Tray | VERIFIED: javaw starts with no console, Windows registers the tray icon, first online start opens the account page and shows "Connect MegaSkill account"; local MCP keeps working while that dialog is open. Menu clicks and Exit from the tray were not driven by the agent (owner check) |
+| Local STDIO MCP | VERIFIED after fix: initialize, tools/list, list/get/search/read; path traversal and unknown skill rejected. FIXED: Cyrillic returned as `?` (System.out used the ANSI code page) |
+| Retrieval quality (small RU/EN set) | FIXED: stop words made BM25 favour unrelated documents; now English question -> Russian document and Russian question -> English document rank first. FIXED: Windows-1251 text failed with MalformedInputException |
+| Integration test | ADDED, PASSING: `KnowledgeIntegrationTest` (opt-in) covers cross-lingual search, legacy encoding, skill-relative paths, create/append/stale-version/delete, external edit/delete, same-size-and-mtime edit found only by full reconciliation, broken file error reporting, restart persistence |
+| Gateway | VERIFIED live: /health 200, protected-resource and authorization-server metadata, unauthenticated tools/list. npm ci, tsc, 7 vitest tests, both npm audits: 0 vulnerabilities. Production not modified |
+| Agent -> gateway relay | VERIFIED: WSS handshake reaches /relay; an invalid credential gets 401. FIXED: the 401 was not recognised (cause-chain bug) and the agent reconnected forever; now it stops with "Credential refused - pair again". FIXED: lost heartbeat/failed ping left the loop blocked as "Connected" forever |
+| Real paired account, OAuth MCP client, two-account isolation, revocation | NOT YET: needs the owner's Google sign-in |
+
+Also fixed: Knowledge.close() interrupted Lucene I/O (`ClosedChannelException`/`AlreadyClosedException` on exit during indexing) -> cooperative cancellation. Java tests: 6 (4 unit + RelayTest + opt-in integration).
 
 ## Priorities for next agent
-| ID | Priority | Task / acceptance |
-|---|---|---|
-| MS-01 | P0 | First launch on owner's Windows: clone, setup, tray, cached model, clean exit/restart; record exact failure/log if any. Verify Maven bootstrap hash and first-run download in practice. |
-| MS-02 | P0 | Real model test: index known multilingual documents, semantic + keyword search, update/delete/restart consistency. Add opt-in integration tests; do not make every CI run download huge models. |
-| MS-03 | P0 | End-to-end local STDIO and remote OAuth + relay. Test authorized and unauthorized calls, isolated accounts, reconnect, revocation, remote edit opt-in and ambiguous write timeout. |
-| MS-04 | P1 | Correct skill-relative response paths and schema validation edges; stable pagination, useful source citations, bounded query length; add integration tests. |
-| MS-05 | P1 | Index scale: avoid complete corpus rehash every 30s; WatchService + reconciliation, durable jobs, batched commits, recovery, memory/disk and throughput benchmarks. Preserve exact change/delete semantics. |
-| MS-06 | P1 | Security review: document parsing sandbox/resource limits, path races/junctions, Windows credential protection, relay authorization and limits, dependency/SBOM scans. |
-| MS-07 | P1 | Shard large Lucene indexes and use bounded streaming ingestion for large files, benchmark recall and latency vs corpus size. No arbitrary total knowledge quota. |
-| MS-08 | P2 | Improve desktop onboarding, choose library/index folder, progress/status, autostart optional, robust upgrade/uninstall; standalone installer later if desired. |
-| MS-09 | P2 | Public OAuth branding/privacy and verification, compatibility docs for ChatGPT/Codex/Claude/Antigravity, registry/Skills.sh discovery once validated. No unsupported claims or paid services. |
+| ID | Priority | Status | Task / acceptance |
+|---|---|---|---|
+| MS-01 | P0 | Mostly done | Owner to confirm tray menu items, pairing via tray and Exit -> restart from start_agent.bat on the real library. |
+| MS-02 | P0 | Done (small set) | Extend the relevance set (more documents, PDFs/DOCX, recall@k) before tuning chunking or RRF weights. |
+| MS-03 | P0 | Open | End-to-end remote: owner pairs the device, then an authorized MCP host calls get_status/list/search; unauthorized calls, second account isolation, reconnect, revocation, remote-edit opt-in, ambiguous write timeout. Risk to check: the gateway answers initialize/tools/list without auth and returns 401 only on tools/call; some hosts start OAuth only on a 401 at connect time. |
+| MS-04 | P1 | Done | Skill-relative paths in every response, query truncation, matched_by. Remaining: stable pagination under concurrent edits, page/heading citations for PDFs. |
+| MS-05 | P1 | Partly done | Done: size+mtime fast scans with hourly/startup/manual SHA-256 reconciliation, batched commits, cached failures, cooperative shutdown. Open: WatchService + reconciliation, durable job queue, memory/disk/throughput benchmarks on a large corpus. |
+| MS-06 | P1 | Open | Security review: document parsing sandbox/resource limits, path races/junctions, Windows credential protection (pair.json is plain JSON in the user profile), relay authorization and limits, dependency/SBOM scans. |
+| MS-07 | P1 | Open | Shard large Lucene indexes and use bounded streaming ingestion for large files, benchmark recall and latency vs corpus size. No arbitrary total knowledge quota. |
+| MS-08 | P2 | Open | Desktop onboarding: model download progress in the tray (first start shows only "Initializing model" for minutes), choose library/index folder, optional autostart, upgrade/uninstall; silence SLF4J/Log4j "no provider" log noise; standalone installer later. |
+| MS-09 | P2 | Open | Public OAuth branding/privacy and verification, compatibility docs for ChatGPT/Codex/Claude/Antigravity, registry/Skills.sh discovery once validated. No unsupported claims or paid services. |
 
 ## Decisions / not implemented
 Embedded Lucene chosen over separate Qdrant; ONNX CPU over Python/GPU requirement. Optional cloud Vector Store backend deferred: local first, no API keys. No browser extension. Current code does not implement native Agent Skills auto-discovery for every host; MCP clients may discover and retrieve instructions with tools. No binary upload over MCP, no arbitrary remote execution, no cross-account library sharing, no sharding yet, no installer bundled with JDK, no automatic Windows startup by default. Maintain security boundaries and don't equate unit tests with full product validation.

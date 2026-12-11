@@ -6,7 +6,7 @@ From CMD:
 ```bat
 git clone https://github.com/ilinic/MegaSkill.git && call MegaSkill\setup.bat
 ```
-JDK >=21 must already be installed and discoverable through JAVA_HOME or PATH. Setup uses existing Maven or a pinned SHA-512-checked Apache Maven ZIP in local app data; runs clean package with tests, then launches javaw --desktop. No admin rights or cloud API keys. First initialization needs network for dependencies and the pinned model/tokenizer; the native DJL tokenizer can also fetch its runtime. Wait for tray state, open account, sign in, create credential and paste into GUI; cancel for local-only use. Remote edits default off; allow via tray only for trusted AI clients. Re-pair replaces the previous device. Google OAuth still in Testing with owner's account registered. Subsequent start_agent.bat without args uses existing JAR. To update: Exit tray -> git pull -> setup.bat. Don't build over a running agent.
+JDK >=21 must already be installed and discoverable through JAVA_HOME, PATH or %USERPROFILE%\.jdks (newest first; a JAVA_HOME pointing at an older JDK is skipped, not fatal). Setup uses existing Maven or a pinned SHA-512-checked Apache Maven ZIP in local app data; runs clean package with tests, then `java -jar megaskill.jar --check` (packaged self-check: multi-release Lucene classes, vector index I/O, ONNX Runtime natives; no network or model), then launches javaw --add-modules jdk.incubator.vector --desktop. No admin rights or cloud API keys. First initialization needs network for dependencies and the pinned model/tokenizer; the native DJL tokenizer can also fetch its runtime. Wait for tray state, open account, sign in, create credential and paste into GUI; cancel for local-only use. Remote edits default off; allow via tray only for trusted AI clients. Re-pair replaces the previous device. Google OAuth still in Testing with owner's account registered. Subsequent start_agent.bat without args uses existing JAR. To update: Exit tray -> git pull -> setup.bat. Don't build over a running agent.
 
 For CLI/diagnostics:
 ```bat
@@ -14,6 +14,7 @@ build_agent.bat
 start_agent.bat --offline
 java -jar agent\target\megaskill.jar --pair
 java -jar agent\target\megaskill.jar --stdio
+java -jar agent\target\megaskill.jar --check
 test_all.bat
 ```
 STDIO is an MCP adapter to already-running agent, not a second model. Configure host-specific MCP syntax with absolute JAR path and same MEGASKILL_HOME. Online clients must support remote MCP OAuth; plan/host compatibility must be tested independently.
@@ -21,6 +22,8 @@ STDIO is an MCP adapter to already-running agent, not a second model. Configure 
 ## Local tests
 ```sh
 mvn -B -f agent/pom.xml test
+# Opt-in real-model test (downloads ~135 MB once; reuse a cache that contains models/):
+mvn -B -f agent/pom.xml test -Dmegaskill.integration=true -Dmegaskill.test.home=<dir>
 cd gateway
 npm ci
 npm run check
@@ -50,4 +53,4 @@ Issuer metadata: https://megaskill.onmcp.run/.well-known/oauth-authorization-ser
 5. Confirm exit frees singleton lock and local endpoint, next start uses cached data. Verify latest Cloudflare deployment and audit before public release.
 
 ## Troubleshooting
-Tray hidden: expand Windows notification area. No startup: check %LOCALAPPDATA%/MegaSkill/agent.log and setup console, Java 21+, native runtime, model checksums and network. Existing process: Exit from tray, do not force-kill during index writes. Offline gateway: verify account pairing and /health, review connection state. No results: confirm folder contains SKILL.md, supported formats and indexing complete; check error status. Version conflict: reread file/version, do not blindly retry. Do not post secrets or private document content in bug reports.
+Tray hidden: expand Windows notification area (Windows 11 registers the icon under javaw.exe in HKCU\Control Panel\NotifyIconSettings and hides new icons by default). Startup failed with `LinkageError ... MemorySegmentIndexInputProvider`: the JAR lost `Multi-Release: true`; rebuild, `--check` catches it. Cyrillic shown as `?` in an MCP client: use an agent build from 11 Dec 2026 or later (STDIO is now explicitly UTF-8). "Credential refused - pair again": the device credential was replaced or revoked; create a new one on the account page and use Connect account. No startup: check %LOCALAPPDATA%/MegaSkill/agent.log and setup console, Java 21+, native runtime, model checksums and network. Existing process: Exit from tray, do not force-kill during index writes. Offline gateway: verify account pairing and /health, review connection state. No results: confirm folder contains SKILL.md, supported formats and indexing complete; check error status. Version conflict: reread file/version, do not blindly retry. Do not post secrets or private document content in bug reports.

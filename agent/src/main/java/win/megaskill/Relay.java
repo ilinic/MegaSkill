@@ -15,30 +15,42 @@ final class Relay implements AutoCloseable {
  private final AtomicBoolean closed=new AtomicBoolean();
  private final ExecutorService calls=new ThreadPoolExecutor(2,4,30,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16));
  private final ScheduledExecutorService heartbeat=Executors.newSingleThreadScheduledExecutor();
- private volatile WebSocket current;private Thread thread;
+ private volatile WebSocket current;private volatile Listener currentListener;private Thread thread;
+ // The gateway auto-answers "ping" with "pong"; without any inbound frame for this long the link is treated as dead.
+ static final long STALE_MS=65_000;
+ private volatile long lastInbound;
  Relay(Knowledge k,JsonNode config,boolean writable){
   knowledge=k;this.writable=writable;URI base=URI.create(config.path("origin").asText());
   if(!"https".equals(base.getScheme())||base.getHost()==null||base.getUserInfo()!=null||base.getQuery()!=null||base.getFragment()!=null||!base.getPath().isEmpty())throw new IllegalArgumentException("Invalid gateway origin");
   url=URI.create("wss://"+base.getAuthority()+"/relay");token=config.path("token").asText();
  }
  void start(){thread=new Thread(this::loop,"megaskill-relay");thread.setDaemon(true);thread.start();
-  heartbeat.scheduleWithFixedDelay(()->{WebSocket ws=current;if(ws!=null&&!ws.isOutputClosed())ws.sendText("ping",true).exceptionally(e->{ws.abort();return null;});},20,20,TimeUnit.SECONDS);
+  heartbeat.scheduleWithFixedDelay(this::beat,20,20,TimeUnit.SECONDS);
+ }
+ private void beat(){
+  WebSocket ws=current;Listener l=currentListener;if(ws==null||l==null)return;
+  // abort() does not invoke the listener, so release the connection loop explicitly.
+  if(System.currentTimeMillis()-lastInbound>STALE_MS||ws.isOutputClosed()){System.err.println("Gateway heartbeat lost; reconnecting");ws.abort();l.done.complete(null);return;}
+  ws.sendText("ping",true).exceptionally(e->{ws.abort();l.done.complete(null);return null;});
  }
  private void loop(){
   var client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();long delay=1000;
   while(!closed.get())try{
    Listener listener=new Listener();WebSocket ws=client.newWebSocketBuilder().header("Authorization","Bearer "+token).connectTimeout(Duration.ofSeconds(15)).buildAsync(url,listener).join();
    if(closed.get()){ws.abort();break;}
-   current=ws;state="Connected";System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;state="Reconnecting";
-  }catch(Exception e){Throwable cause=e;while(cause.getCause()!=null&&cause.getCause()!=cause)cause=cause.getCause();
-   if(cause instanceof WebSocketHandshakeException w&&(w.getResponse().statusCode()==401||w.getResponse().statusCode()==403)){state="Credential refused - pair again";System.err.println("Gateway credential revoked or refused; pair again.");break;}
-   state="Reconnecting";System.err.println("Gateway disconnected; reconnecting");
+   lastInbound=System.currentTimeMillis();currentListener=listener;current=ws;state="Connected";System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;currentListener=null;state="Reconnecting";
+  }catch(Exception e){int status=handshakeStatus(e);
+   if(status==401||status==403){state="Credential refused - pair again";System.err.println("Gateway credential revoked or refused; pair again.");break;}
+   state="Reconnecting";System.err.println("Gateway disconnected"+(status>0?" (HTTP "+status+")":"")+"; reconnecting");
   }finally{WebSocket ws=current;current=null;if(ws!=null)ws.abort();if(!closed.get()){try{Thread.sleep(delay+ThreadLocalRandom.current().nextLong(250));}catch(InterruptedException e){Thread.currentThread().interrupt();break;}delay=Math.min(30000,delay*2);}}
  }
+ /** HTTP status of a refused WebSocket upgrade. The JDK wraps it: CompletionException -> WebSocketHandshakeException -> CheckFailedException. */
+ static int handshakeStatus(Throwable e){for(Throwable t=e;t!=null;t=t.getCause()==t?null:t.getCause())if(t instanceof WebSocketHandshakeException w&&w.getResponse()!=null)return w.getResponse().statusCode();return -1;}
  private final class Listener implements WebSocket.Listener {
   final CompletableFuture<Void> done=new CompletableFuture<>();final StringBuilder buffer=new StringBuilder();final Set<String> seen=new HashSet<>();
   public void onOpen(WebSocket ws){ws.request(1);}
   public CompletionStage<?> onText(WebSocket ws,CharSequence text,boolean last){
+   lastInbound=System.currentTimeMillis();
    if(buffer.length()+text.length()>Main.MAX){ws.abort();done.complete(null);return null;}
    buffer.append(text);if(last){String msg=buffer.toString();buffer.setLength(0);if(!msg.equals("pong"))try{
     JsonNode req=Main.JSON.readTree(msg);String id=req.path("id").asText();
@@ -59,5 +71,5 @@ final class Relay implements AutoCloseable {
    synchronized(sendLock){if(!ws.isOutputClosed())ws.sendText(value,true).join();}
   }catch(Exception e){ws.abort();}
  }
- public void close(){closed.set(true);state="Disconnected";if(current!=null)current.abort();if(thread!=null)thread.interrupt();heartbeat.shutdownNow();calls.shutdownNow();}
+ public void close(){closed.set(true);state="Disconnected";WebSocket ws=current;if(ws!=null)ws.abort();if(thread!=null)thread.interrupt();heartbeat.shutdownNow();calls.shutdownNow();}
 }

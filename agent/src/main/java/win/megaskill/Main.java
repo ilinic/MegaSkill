@@ -66,21 +66,38 @@ public final class Main {
   }return Map.of("jsonrpc","2.0","id",id,"result",result);
  }
  static void stdio()throws Exception{
+  // MCP stdio is UTF-8 JSON; on Windows System.out would use the console/ANSI code page and turn Cyrillic into '?'.
+  PrintStream out=new PrintStream(new FileOutputStream(FileDescriptor.out),true,java.nio.charset.StandardCharsets.UTF_8);
   HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
   try(BufferedReader in=new BufferedReader(new InputStreamReader(System.in,java.nio.charset.StandardCharsets.UTF_8))){
    String line;while((line=in.readLine())!=null){if(line.length()>MAX)continue;JsonNode req;
-    try{req=JSON.readTree(line);}catch(Exception e){System.out.println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");continue;}
+    try{req=JSON.readTree(line);}catch(Exception e){out.println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");continue;}
     Object res=rpc(req,(name,args)->{
      try{JsonNode ep=JSON.readTree(Files.readString(home().resolve("endpoint.json")));int port=ep.path("port").asInt();if(port<1||port>65535)throw new IOException();
       var r=client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/call")).header("Authorization","Bearer "+ep.path("token").asText()).header("Content-Type","application/json").timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("name",name,"arguments",args)))).build(),HttpResponse.BodyHandlers.ofString());
       return JSON.readTree(r.body());
      }catch(Exception e){return Map.of("error","LOCAL_AGENT_UNAVAILABLE: start MegaSkill --serve");}
-    });if(res!=null){System.out.println(JSON.writeValueAsString(res));System.out.flush();}
+    });if(res!=null){out.println(JSON.writeValueAsString(res));out.flush();}
    }
   }
  }
+ /** Packaged-JAR self-check: multi-release Lucene classes, vector index I/O and ONNX Runtime natives. No network or model. */
+ static void selfCheck()throws Exception{
+  Path dir=Files.createTempDirectory("megaskill-check-");
+  try{
+   try(var d=org.apache.lucene.store.FSDirectory.open(dir);var w=new org.apache.lucene.index.IndexWriter(d,new org.apache.lucene.index.IndexWriterConfig(new org.apache.lucene.analysis.standard.StandardAnalyzer()))){
+    var doc=new org.apache.lucene.document.Document();float[] v=new float[Embedder.DIM];v[0]=1;
+    doc.add(new org.apache.lucene.document.KnnFloatVectorField("vector",v,org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT));w.addDocument(doc);w.commit();
+    try(var r=org.apache.lucene.index.DirectoryReader.open(w)){if(new org.apache.lucene.search.IndexSearcher(r).search(new org.apache.lucene.search.KnnFloatVectorQuery("vector",v,1),1).scoreDocs.length!=1)throw new IllegalStateException("Vector search failed");}
+   }
+   ai.onnxruntime.OrtEnvironment.getEnvironment();
+  }finally{try(var paths=Files.walk(dir)){for(Path p:paths.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(p);}}
+  System.out.println("MegaSkill self-check OK");
+ }
  public static void main(String[] args)throws Exception{
-  List<String> flags=Arrays.asList(args);Path home=home();Files.createDirectories(home);
+  List<String> flags=Arrays.asList(args);
+  if(flags.contains("--check")){selfCheck();return;}
+  Path home=home();Files.createDirectories(home);
   if(flags.contains("--stdio")){stdio();return;}
   if(flags.contains("--pair")){
    Console c=System.console();if(c==null)throw new IllegalStateException("Run --pair in an interactive terminal");
@@ -89,7 +106,7 @@ public final class Main {
    savePair(home,url,token);System.err.println("Paired locally. Restart the agent.");return;
   }
   boolean desktop=flags.contains("--desktop");
-  try{serve(flags,home,desktop);}catch(Exception e){
+  try{serve(flags,home,desktop);}catch(Exception|LinkageError e){ // LinkageError: broken JAR/native runtime must still be reported
    System.err.println("Startup failed: "+e.getClass().getSimpleName());e.printStackTrace(System.err);
    if(desktop&&!java.awt.GraphicsEnvironment.isHeadless()){
     javax.swing.SwingUtilities.invokeAndWait(()->javax.swing.JOptionPane.showMessageDialog(null,"MegaSkill could not start. See "+home.resolve("agent.log"),"MegaSkill",javax.swing.JOptionPane.ERROR_MESSAGE));

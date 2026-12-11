@@ -25,6 +25,9 @@ $candidates = @()
 if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME 'bin\javac.exe') }
 $cmd = Get-Command javac.exe -ErrorAction SilentlyContinue
 if ($cmd) { $candidates += $cmd.Source }
+# JDKs downloaded by IntelliJ IDEA (or placed manually) under %USERPROFILE%\.jdks, newest first.
+$jdks = Join-Path $env:USERPROFILE '.jdks'
+if (Test-Path -LiteralPath $jdks) { $candidates += Get-ChildItem -LiteralPath $jdks -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'bin\javac.exe' } }
 foreach ($javac in $candidates) {
     if (-not (Test-Path -LiteralPath $javac)) { continue }
     $version = (& $javac -version 2>&1 | Out-String)
@@ -68,8 +71,12 @@ Write-Host 'Building and testing MegaSkill...'
 if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit code $LASTEXITCODE" }
 }
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
+# Verify the packaged JAR (multi-release Lucene, vector index, ONNX Runtime natives) before launching the tray.
+& (Join-Path $jdk 'bin\java.exe') -jar $jar --check
+if ($LASTEXITCODE -ne 0) { throw "Packaged agent self-check failed with exit code $LASTEXITCODE" }
 # javaw has no console. DesktopTray owns the application lifecycle and log.
-Start-Process -FilePath $javaw -ArgumentList @('-jar', ('"' + $jar + '"'), '--desktop') -WorkingDirectory $repo
+# Vector API speeds up Lucene HNSW search; incubator module ships with every JDK 21+.
+Start-Process -FilePath $javaw -ArgumentList @('--add-modules', 'jdk.incubator.vector', '-jar', ('"' + $jar + '"'), '--desktop') -WorkingDirectory $repo
 Write-Host 'MegaSkill launched. Look for its icon in the Windows notification area (including hidden icons).'
 Write-Host "Knowledge: $env:MEGASKILL_SKILLS"
 Write-Host "Log: $(Join-Path $homeDir 'agent.log')"

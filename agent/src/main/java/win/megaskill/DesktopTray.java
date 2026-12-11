@@ -48,7 +48,7 @@ final class DesktopTray implements AutoCloseable {
   menu.add(item("Open account in browser",()->browse(Main.DEFAULT_GATEWAY+"/account")));
   pair.setEnabled(false);pair.addActionListener(e->pair());menu.add(pair);
   writes.addItemListener(e->changeWrites());menu.add(writes);
-  scan.setEnabled(false);scan.addActionListener(e->{Knowledge k=knowledge;if(k!=null&&!closed)k.requestScan();});menu.add(scan);
+  scan.setEnabled(false);scan.addActionListener(e->{Knowledge k=knowledge;if(k!=null&&!closed)k.requestScan(true);});menu.add(scan);
   menu.add(item("Show status",this::showStatus));
   menu.add(item("Open log",()->openPath(home.resolve("agent.log"))));
   menu.addSeparator();menu.add(item("Exit",()->{status.setLabel("Stopping...");pair.setEnabled(false);scan.setEnabled(false);writes.setEnabled(false);exit.run();}));

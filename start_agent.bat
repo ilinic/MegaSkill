@@ -7,5 +7,5 @@ if "%~1"=="" (
   exit /b 0
 )
 if not exist "agent\target\megaskill.jar" (echo Run build_agent.bat first. & exit /b 1)
-java -jar "agent\target\megaskill.jar" --serve %*
+java --add-modules jdk.incubator.vector -jar "agent\target\megaskill.jar" --serve %*
 exit /b %errorlevel%
