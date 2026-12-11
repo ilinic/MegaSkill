@@ -21,6 +21,9 @@ Local MCP clients (Codex, Claude Code, Antigravity) use stdio:
 ```
 Start the primary agent separately. The stdio adapter uses a private authenticated loopback connection to that single process; no duplicate index/model. Configure using each client's actual config syntax.
 
+## Windows scripts
+Run `build_agent.bat` to build locally, `start_agent.bat --offline` for local-only mode, or `start_agent.bat --allow-remote-writes` after pairing. `test_all.bat` runs Java and Worker tests. `deploy_gateway.bat` deploys the configured Worker from your computer after tests and remote migrations. GitHub Actions only runs tests and TypeScript checks; no package, release, deployment or artifact publication.
+
 ## Remote use
 See [gateway deployment instructions](gateway/README.md). After deploy, sign in on the site, create a device credential, run `java -jar agent/target/megaskill.jar --pair` in a terminal, paste HTTPS origin and credential, then restart using `--serve`. Connect the same account in your MCP-capable AI client through OAuth. Local remote writes are disabled by default: use `--allow-remote-writes` to allow authorized connected clients to modify knowledge. No arbitrary OS commands; credentials must stay private. One active device per account. No requirement for paid Cloudflare tier, but quotas apply.
 

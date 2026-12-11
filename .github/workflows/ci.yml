@@ -1,4 +1,4 @@
-name: MegaSkill CI
+name: MegaSkill tests
 on: [push, pull_request]
 permissions:
   contents: read
@@ -12,7 +12,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - run: mvn -B -f agent/pom.xml clean package
+      - run: mvn -B -f agent/pom.xml test
   gateway:
     runs-on: ubuntu-latest
     defaults:
@@ -25,4 +25,4 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm run check
-      - run: npm run build
+      - run: npm test
