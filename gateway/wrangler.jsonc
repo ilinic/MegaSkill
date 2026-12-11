@@ -52,7 +52,8 @@
       "vars": {
         "PUBLIC_ORIGIN": "https://megaskill.onmcp.run",
         "EXTENSION_ORIGINS": "[]",
-        "ALLOW_LOCAL_DEVELOPMENT": "false"
+        "ALLOW_LOCAL_DEVELOPMENT": "false",
+        "GOOGLE_CLIENT_ID": "618390177216-e9lge97juh8g5kpqsfachirrdb8063ke.apps.googleusercontent.com"
       },
       "d1_databases": [
         {
@@ -72,7 +73,8 @@
       },
       "observability": {
         "enabled": false
-      }
+      },
+      "keep_vars": true
     }
   }
 }
