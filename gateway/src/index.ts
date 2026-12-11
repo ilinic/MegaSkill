@@ -26,7 +26,7 @@ async function route(req:Request,env:Env):Promise<Response>{
  if(p.startsWith("/api/auth/")){
   const suffix=p.slice("/api/auth".length);
   if(!authPaths.has(suffix)&&!/^\/callback\/(google|microsoft)$/.test(suffix))return new Response(null,{status:404});
-  return auth.handler(req.method==="POST"&&req.body?new Request(req,{body:await readBytes(req,32768)}):req);
+  return auth.handler(req.method==="POST"&&req.body?new Request(req,{body:new Uint8Array(await readBytes(req,32768)).buffer}):req);
  }
  if(p==="/account"){await browserUser(req,auth);return page("account",env);}
  if((p==="/api/pair"||p==="/api/revoke")&&req.method==="POST"){
