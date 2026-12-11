@@ -1,0 +1,41 @@
+{
+  "name": "megaskill",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-24",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "observability": {
+    "enabled": false
+  },
+  "vars": {
+    "PUBLIC_ORIGIN": "http://localhost:8787",
+    "EXTENSION_ORIGINS": "[]",
+    "ALLOW_LOCAL_DEVELOPMENT": "true"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "megaskill",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENT_ROOMS",
+        "class_name": "AgentRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "AgentRoom"
+      ]
+    }
+  ]
+}
