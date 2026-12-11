@@ -1,0 +1,108 @@
+package win.megaskill;
+import com.fasterxml.jackson.databind.*;
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.file.*;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import java.time.Duration;
+
+public final class Main {
+ static final ObjectMapper JSON=new ObjectMapper();
+ static final JsonNode TOOLS;
+ static{try(InputStream in=Main.class.getResourceAsStream("/tools.json")){TOOLS=JSON.readTree(in);}catch(Exception e){throw new ExceptionInInitializerError(e);}}
+ static final int MAX=1024*1024;
+ static Path home(){return Path.of(System.getenv().getOrDefault("MEGASKILL_HOME",System.getProperty("os.name").toLowerCase().contains("win")?System.getenv().getOrDefault("LOCALAPPDATA",System.getProperty("user.home"))+"/MegaSkill":System.getProperty("user.home")+"/.megaskill"));}
+ static Path root(){return Path.of(System.getenv().getOrDefault("MEGASKILL_SKILLS",System.getProperty("user.home")+"/Documents/MegaSkills"));}
+ static void privateWrite(Path p,String text)throws Exception{
+  Files.createDirectories(p.getParent());Path tmp=Files.createTempFile(p.getParent(),".ms-",".tmp");
+  try{if(Files.getFileStore(tmp).supportsFileAttributeView("posix"))Files.setPosixFilePermissions(tmp,PosixFilePermissions.fromString("rw-------"));Files.writeString(tmp,text);Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}finally{Files.deleteIfExists(tmp);}
+ }
+ static void validate(String name,JsonNode a){
+  if(!a.isObject())throw new IllegalArgumentException("Arguments must be an object");
+  JsonNode schema=null;for(JsonNode t:TOOLS)if(t.path("name").asText().equals(name)){schema=t.path("inputSchema");break;}
+  if(schema==null)throw new IllegalArgumentException("Unknown tool");
+  for(JsonNode r:schema.path("required"))if(!a.has(r.asText()))throw new IllegalArgumentException("Missing argument: "+r.asText());
+  var fields=a.fields();while(fields.hasNext()){var f=fields.next();JsonNode rule=schema.path("properties").get(f.getKey()),v=f.getValue();if(rule==null)throw new IllegalArgumentException("Unknown argument: "+f.getKey());
+   switch(rule.path("type").asText()){
+    case "string":if(!v.isTextual()||v.asText().length()>rule.path("maxLength").asInt(Integer.MAX_VALUE)||v.asText().length()<rule.path("minLength").asInt(0)||rule.has("pattern")&&!v.asText().matches(rule.path("pattern").asText()))throw new IllegalArgumentException("Invalid argument: "+f.getKey());break;
+    case "integer":if(!v.isIntegralNumber()||!v.canConvertToInt()||v.asInt()<rule.path("minimum").asInt(Integer.MIN_VALUE)||v.asInt()>rule.path("maximum").asInt(Integer.MAX_VALUE))throw new IllegalArgumentException("Invalid integer: "+f.getKey());break;
+   }
+   if(rule.has("enum")){boolean found=false;for(JsonNode x:rule.path("enum"))if(x.equals(v))found=true;if(!found)throw new IllegalArgumentException("Invalid option: "+f.getKey());}
+  }
+ }
+ static Object invoke(Knowledge k,String name,JsonNode args,boolean writable){
+  try{return k.call(name,args,writable);}catch(IllegalArgumentException e){return Map.of("error",e.getMessage());}catch(Exception e){System.err.println("Tool failure "+name+": "+e.getClass().getSimpleName());return Map.of("error","Tool failed: "+e.getClass().getSimpleName());}
+ }
+ static Object toolResult(Object value)throws Exception{
+  JsonNode node=JSON.valueToTree(value);
+  return Map.of("content",List.of(Map.of("type","text","text",JSON.writeValueAsString(value))),"structuredContent",value,"isError",node.has("error"));
+ }
+ static Object rpc(JsonNode req,java.util.function.BiFunction<String,JsonNode,Object> call)throws Exception{
+  String method=req.path("method").asText();if(!req.has("id"))return null;JsonNode id=req.get("id");Object result;
+  switch(method){
+   case "initialize":result=Map.of("protocolVersion",List.of("2024-11-05","2025-03-26","2025-06-18","2025-11-25").contains(req.path("params").path("protocolVersion").asText())?req.path("params").path("protocolVersion").asText():"2025-11-25","capabilities",Map.of("tools",Map.of()),"serverInfo",Map.of("name","megaskill","version","0.1.0"),"instructions","Read skill instructions and use search_knowledge for large knowledge bases. Cite sources and use expected_version on edits.");break;
+   case "ping":result=Map.of();break;
+   case "tools/list":result=Map.of("tools",TOOLS);break;
+   case "tools/call":JsonNode p=req.path("params");result=toolResult(call.apply(p.path("name").asText(),p.has("arguments")?p.get("arguments"):JSON.createObjectNode()));break;
+   default:return Map.of("jsonrpc","2.0","id",id,"error",Map.of("code",-32601,"message","Method not found"));
+  }return Map.of("jsonrpc","2.0","id",id,"result",result);
+ }
+ static void stdio()throws Exception{
+  HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+  try(BufferedReader in=new BufferedReader(new InputStreamReader(System.in,java.nio.charset.StandardCharsets.UTF_8))){
+   String line;while((line=in.readLine())!=null){if(line.length()>MAX)continue;JsonNode req;
+    try{req=JSON.readTree(line);}catch(Exception e){System.out.println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");continue;}
+    Object res=rpc(req,(name,args)->{
+     try{JsonNode ep=JSON.readTree(Files.readString(home().resolve("endpoint.json")));int port=ep.path("port").asInt();if(port<1||port>65535)throw new IOException();
+      var r=client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/call")).header("Authorization","Bearer "+ep.path("token").asText()).header("Content-Type","application/json").timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("name",name,"arguments",args)))).build(),HttpResponse.BodyHandlers.ofString());
+      return JSON.readTree(r.body());
+     }catch(Exception e){return Map.of("error","LOCAL_AGENT_UNAVAILABLE: start MegaSkill --serve");}
+    });if(res!=null){System.out.println(JSON.writeValueAsString(res));System.out.flush();}
+   }
+  }
+ }
+ public static void main(String[] args)throws Exception{
+  List<String> flags=Arrays.asList(args);Path home=home();Files.createDirectories(home);
+  if(flags.contains("--stdio")){stdio();return;}
+  if(flags.contains("--pair")){
+   Console c=System.console();if(c==null)throw new IllegalStateException("Run --pair in an interactive terminal");
+   String url=c.readLine("MegaSkill gateway HTTPS origin: ").trim();
+   URI u=URI.create(url);if(!u.getScheme().equals("https")||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null||!(u.getPath().isEmpty()||u.getPath().equals("/")))throw new IllegalArgumentException("Use HTTPS origin");
+   char[] raw=c.readPassword("Paste device credential: ");String token=new String(raw).trim();Arrays.fill(raw,'\0');
+   if(!token.matches("[a-f0-9-]{72}"))throw new IllegalArgumentException("Invalid credential");
+   privateWrite(home.resolve("pair.json"),JSON.writeValueAsString(Map.of("origin",url.replaceAll("/$",""),"token",token)));System.err.println("Paired locally. Restart the agent.");return;
+  }
+  // One process per home; protect the index and endpoint from duplicate launches.
+  try(var lockChannel=java.nio.channels.FileChannel.open(home.resolve("agent.lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);var lock=lockChannel.tryLock()){
+   if(lock==null)throw new IllegalStateException("MegaSkill is already running");
+   try(Knowledge knowledge=new Knowledge(root(),home)){
+    String localToken=UUID.randomUUID().toString()+UUID.randomUUID();
+    HttpServer http=HttpServer.create(new InetSocketAddress("127.0.0.1",0),16);
+    ExecutorService pool=Executors.newFixedThreadPool(4);
+    http.setExecutor(pool);
+    http.createContext("/call",ex->{try{
+     String auth=ex.getRequestHeaders().getFirst("Authorization");
+     boolean valid=auth!=null&&MessageDigest.isEqual(auth.getBytes(java.nio.charset.StandardCharsets.UTF_8),("Bearer "+localToken).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+     if(!valid||ex.getRequestHeaders().containsKey("Origin")||!ex.getRequestMethod().equals("POST")){ex.sendResponseHeaders(403,-1);return;}
+     byte[] body=ex.getRequestBody().readNBytes(MAX+1);if(body.length>MAX){ex.sendResponseHeaders(413,-1);return;}
+     JsonNode req=JSON.readTree(body);byte[] result=JSON.writeValueAsBytes(invoke(knowledge,req.path("name").asText(),req.path("arguments"),true));
+     ex.getResponseHeaders().set("Content-Type","application/json");ex.sendResponseHeaders(200,result.length);ex.getResponseBody().write(result);
+    }catch(Exception e){try{ex.sendResponseHeaders(400,-1);}catch(Exception ignored){}}finally{ex.close();}});
+    http.start();privateWrite(home.resolve("endpoint.json"),JSON.writeValueAsString(Map.of("port",http.getAddress().getPort(),"token",localToken)));
+    Relay relay=null;
+    if(Files.isRegularFile(home.resolve("pair.json"))&&!flags.contains("--offline")){
+     JsonNode pair=JSON.readTree(Files.readString(home.resolve("pair.json")));relay=new Relay(knowledge,pair,flags.contains("--allow-remote-writes"));relay.start();
+    }
+    System.err.println("MegaSkill ready. Library: "+knowledge.root+"; local MCP via --stdio. Remote writes "+(flags.contains("--allow-remote-writes")?"enabled":"disabled"));
+    CountDownLatch stop=new CountDownLatch(1);Relay finalRelay=relay;
+    Runtime.getRuntime().addShutdownHook(new Thread(()->{if(finalRelay!=null)finalRelay.close();http.stop(1);pool.shutdownNow();try{Files.deleteIfExists(home.resolve("endpoint.json"));}catch(IOException ignored){}stop.countDown();}));
+    stop.await();
+   }
+  }
+ }
+}

@@ -1,2 +1,31 @@
 # MegaSkill
-MegaSkill — scalable knowledge for AI agents
+Local-first, scalable knowledge for AI agents. One native Java agent, one optional Cloudflare MCP gateway, no browser extension. Source-only MVP (0.1.0); build and live end-to-end validation required before production.
+
+## Local use
+Requires Java 21+ and Maven 3.9+ to build. The first startup downloads a pinned, checksum-verified multilingual E5-small ONNX model and tokenizer; DJL may also fetch its native tokenizer library. No OpenAI API key. CPU embeddings, Lucene hybrid search (HNSW + BM25/RRF), Tika extraction and filesystem-based versioned writes. Originals stay in your chosen skill folder. Retrieved passages are sent to the requesting AI.
+```sh
+mvn -f agent/pom.xml clean package
+java -jar agent/target/megaskill.jar --serve --offline
+```
+Set MEGASKILL_SKILLS to a library folder and MEGASKILL_HOME to a separate app-data directory if desired. Defaults are ~/Documents/MegaSkills and %LOCALAPPDATA%/MegaSkill (Windows) or ~/.megaskill. Each skill is a directory containing SKILL.md plus any nested knowledge files. The agent scans every 30 seconds and also schedules rescans after tool writes. SHA-256 detects modified files; Lucene atomically replaces the corresponding document block, removes deleted sources, and persists indexes. Individual files have safety limits (128 MiB / 8 million extracted characters); total corpus is not artificially capped, but single-index Lucene capacity and hardware remain finite; sharding is a future task.
+```text
+MegaSkills/
+  startup/
+    SKILL.md
+    knowledge/notes.md
+    knowledge/book.pdf
+```
+Local MCP clients (Codex, Claude Code, Antigravity) use stdio:
+```json
+{"mcpServers":{"megaskill":{"command":"java","args":["-jar","/absolute/path/megaskill.jar","--stdio"]}}}
+```
+Start the primary agent separately. The stdio adapter uses a private authenticated loopback connection to that single process; no duplicate index/model. Configure using each client's actual config syntax.
+
+## Remote use
+See [gateway deployment instructions](gateway/README.md). After deploy, sign in on the site, create a device credential, run `java -jar agent/target/megaskill.jar --pair` in a terminal, paste HTTPS origin and credential, then restart using `--serve`. Connect the same account in your MCP-capable AI client through OAuth. Local remote writes are disabled by default: use `--allow-remote-writes` to allow authorized connected clients to modify knowledge. No arbitrary OS commands; credentials must stay private. One active device per account. No requirement for paid Cloudflare tier, but quotas apply.
+
+## Tools
+list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. Search returns source path, hash and UTF-16 character offset in extracted text (not PDF page number). Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
+
+## Status
+Initial source implementation. No live Cloudflare deployment, production OAuth, bundled installer or verified cross-client compatibility yet. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
