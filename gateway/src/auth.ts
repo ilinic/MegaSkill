@@ -6,13 +6,17 @@ import { z } from "zod";
 import { bearer, extensionOrigins, origin, PublicError, type Env } from "./types";
 
 export const MCP_SCOPE = "megaskill:use";
-// Access tokens: 1 hour. With 5 minutes, hosts such as ChatGPT that refresh lazily sent expired tokens
-// mid-conversation and surfaced intermittent 401s on single tool calls (owner report, 12 Dec 2026).
-export const ACCESS_TOKEN_TTL = 60 * 60;
-export const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
+// Owner decision 12 Dec 2026: connectors must not drop. With 5-minute access tokens, hosts such as ChatGPT
+// that refresh lazily sent expired tokens mid-conversation (intermittent 401 on single tool calls).
+// Access token: 24 h. Refresh token: 365 days, renewed on every refresh (so it only lapses after a year unused).
+// Kill switch stays immediate: tokens are bound to the sign-in session, so signing out on the account
+// page (or deleting the session) invalidates every connector token at once.
+export const ACCESS_TOKEN_TTL = 24 * 60 * 60;
+export const REFRESH_TOKEN_TTL = 365 * 24 * 60 * 60;
 // OAuth access tokens carry the sign-in session id (sid) and are rejected once that browser session
 // expires, even after a successful refresh. Keep the session as long as the refresh token so a
-// connected MCP host does not start failing 7 days (library default) after authorization.
+// connected MCP host does not start failing 7 days (library default) after authorization. The session
+// itself is not renewed by refreshes, so this is the longest a connector works without signing in again.
 export const SESSION_TTL = REFRESH_TOKEN_TTL;
 export const MCP_AUTH_SCOPES = [MCP_SCOPE, "offline_access"];
 

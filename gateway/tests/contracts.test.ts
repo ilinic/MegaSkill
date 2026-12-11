@@ -34,7 +34,8 @@ describe("gateway boundaries",()=>{
   expect(opts.appName).toBe("MegaSkill");
   expect(opts.basePath).toBe("/api/auth");
   expect(MCP_AUTH_SCOPES).toContain("megaskill:use");
-  expect(ACCESS_TOKEN_TTL).toBe(3600);
+  expect(ACCESS_TOKEN_TTL).toBe(86400);
+  expect(REFRESH_TOKEN_TTL).toBe(365*86400);
   // Tokens are bound to the sign-in session; it must not expire before the refresh token.
   expect(opts.session?.expiresIn).toBeGreaterThanOrEqual(REFRESH_TOKEN_TTL);
  });
