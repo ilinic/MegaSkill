@@ -20,7 +20,7 @@ Cloudflare handles identity, device routing and transient request/results. It do
 |---|---|
 | agent/pom.xml | Java 21, Maven, Lucene 9, ONNX Runtime, DJL tokenizers, Tika, Jackson, JUnit; shaded JAR packaging locally. The shaded manifest must keep `Multi-Release: true`: Lucene's Java 21 MMapDirectory provider lives in META-INF/versions/21 |
 | Main.java | CLI modes (incl. `--check` packaged self-check), singleton lock, loopback authentication and HTTP, UTF-8 STDIO JSON-RPC, pair config, lifecycle |
-| DesktopTray.java | AWT tray, status, browser pairing, remote-edit preference, rescan, logs and exit |
+| DesktopTray.java | AWT TrayIcon with a Swing JPopupMenu (Windows look and feel; native AWT tray menus ignore display scaling and showed tiny text at 225%), positioned inside the screen work area via an invisible owner window; status, browser pairing, remote-edit preference, full rescan, logs and exit |
 | Knowledge.java | file scan, extraction, chunking, Lucene index and search, tool operations |
 | Embedder.java | pinned multilingual E5-small model/tokenizer downloads, hash verification, CPU inference and normalized 384-d vectors |
 | Filesafe.java | relative path validation, symlink checks, SHA-256 versions, atomic text writes |
