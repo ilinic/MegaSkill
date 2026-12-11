@@ -6,9 +6,14 @@ import { z } from "zod";
 import { bearer, extensionOrigins, origin, PublicError, type Env } from "./types";
 
 export const MCP_SCOPE = "megaskill:use";
-// Short-lived access tokens; refresh tokens expire independently.
-export const ACCESS_TOKEN_TTL = 5 * 60;
+// Access tokens: 1 hour. With 5 minutes, hosts such as ChatGPT that refresh lazily sent expired tokens
+// mid-conversation and surfaced intermittent 401s on single tool calls (owner report, 12 Dec 2026).
+export const ACCESS_TOKEN_TTL = 60 * 60;
 export const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
+// OAuth access tokens carry the sign-in session id (sid) and are rejected once that browser session
+// expires, even after a successful refresh. Keep the session as long as the refresh token so a
+// connected MCP host does not start failing 7 days (library default) after authorization.
+export const SESSION_TTL = REFRESH_TOKEN_TTL;
 export const MCP_AUTH_SCOPES = [MCP_SCOPE, "offline_access"];
 
 // Reuse one configuration for schema generation, authorization and verification.
@@ -34,6 +39,7 @@ export function authOptions(env: Env): BetterAuthOptions {
     secret: env.BETTER_AUTH_SECRET, database: env.DB,
     trustedOrigins: [base, ...extensionOrigins(env)],
     emailAndPassword: { enabled: false },
+    session: { expiresIn: SESSION_TTL, updateAge: 24 * 60 * 60 },
     account: { accountLinking: { enabled: false }, encryptOAuthTokens: true },
     // Migrations and CI validate the schema. The library's automatic schema
     // probe is fire-and-forget and must not escape a Workers request lifetime.

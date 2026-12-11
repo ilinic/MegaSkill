@@ -2,7 +2,7 @@ import {describe,it,expect} from "vitest";
 import Ajv from "ajv";
 import {tools,names} from "../src/catalog";
 import {bearer,digest,secret,origin,readJson,type Env} from "../src/types";
-import {authOptions,MCP_AUTH_SCOPES,ACCESS_TOKEN_TTL} from "../src/auth";
+import {authOptions,MCP_AUTH_SCOPES,ACCESS_TOKEN_TTL,REFRESH_TOKEN_TTL} from "../src/auth";
 
 describe("shared MCP contract",()=>{
  const ajv=new Ajv({strict:true});
@@ -34,7 +34,9 @@ describe("gateway boundaries",()=>{
   expect(opts.appName).toBe("MegaSkill");
   expect(opts.basePath).toBe("/api/auth");
   expect(MCP_AUTH_SCOPES).toContain("megaskill:use");
-  expect(ACCESS_TOKEN_TTL).toBe(300);
+  expect(ACCESS_TOKEN_TTL).toBe(3600);
+  // Tokens are bound to the sign-in session; it must not expire before the refresh token.
+  expect(opts.session?.expiresIn).toBeGreaterThanOrEqual(REFRESH_TOKEN_TTL);
  });
  it("accepts device credentials only through bearer header",async()=>{
   const token=secret();
