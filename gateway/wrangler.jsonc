@@ -37,5 +37,42 @@
         "AgentRoom"
       ]
     }
-  ]
+  ],
+  "env": {
+    "production": {
+      "name": "megaskill",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        {
+          "pattern": "megaskill.onmcp.run",
+          "custom_domain": true
+        }
+      ],
+      "vars": {
+        "PUBLIC_ORIGIN": "https://megaskill.onmcp.run",
+        "EXTENSION_ORIGINS": "[]",
+        "ALLOW_LOCAL_DEVELOPMENT": "false"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "megaskill",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "AGENT_ROOMS",
+            "class_name": "AgentRoom"
+          }
+        ]
+      },
+      "observability": {
+        "enabled": false
+      }
+    }
+  }
 }

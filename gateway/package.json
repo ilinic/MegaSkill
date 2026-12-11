@@ -7,13 +7,14 @@
     "dev": "wrangler dev",
     "check": "tsc --noEmit",
     "build": "wrangler deploy --dry-run --outdir dist",
-    "deploy": "wrangler deploy",
+    "deploy": "wrangler deploy --env production",
     "db:local": "wrangler d1 migrations apply megaskill --local",
-    "db:remote": "wrangler d1 migrations apply megaskill --remote"
+    "db:remote": "wrangler d1 migrations apply megaskill --remote --env production"
   },
   "dependencies": {
     "@better-auth/oauth-provider": "1.7.12",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "8.20.0",
     "better-auth": "1.7.12",
     "zod": "4.3.6"
   },
