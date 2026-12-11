@@ -22,6 +22,19 @@ public final class Main {
   Files.createDirectories(p.getParent());Path tmp=Files.createTempFile(p.getParent(),".ms-",".tmp");
   try{if(Files.getFileStore(tmp).supportsFileAttributeView("posix"))Files.setPosixFilePermissions(tmp,PosixFilePermissions.fromString("rw-------"));Files.writeString(tmp,text);Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}finally{Files.deleteIfExists(tmp);}
  }
+ static final String DEFAULT_GATEWAY="https://megaskill.onmcp.run";
+ static void savePair(Path home,String url,String token)throws Exception{
+  URI u=URI.create(url);
+  if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null||!(u.getPath().isEmpty()||u.getPath().equals("/")))throw new IllegalArgumentException("Use an HTTPS origin");
+  if(!token.matches("(?i)([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}){2}"))throw new IllegalArgumentException("Invalid device credential");
+  privateWrite(home.resolve("pair.json"),JSON.writeValueAsString(Map.of("origin",url.replaceAll("/$",""),"token",token)));
+ }
+ static void desktopLog(Path home)throws IOException{
+  Path log=home.resolve("agent.log");
+  if(Files.exists(log)&&Files.size(log)>5L*1024*1024)Files.move(log,home.resolve("agent.previous.log"),StandardCopyOption.REPLACE_EXISTING);
+  PrintStream out=new PrintStream(Files.newOutputStream(log,StandardOpenOption.CREATE,StandardOpenOption.APPEND),true,java.nio.charset.StandardCharsets.UTF_8);
+  System.setOut(out);System.setErr(out);System.err.println("\nMegaSkill startup "+java.time.Instant.now());
+ }
  static void validate(String name,JsonNode a){
   if(!a.isObject())throw new IllegalArgumentException("Arguments must be an object");
   JsonNode schema=null;for(JsonNode t:TOOLS)if(t.path("name").asText().equals(name)){schema=t.path("inputSchema");break;}
@@ -72,15 +85,31 @@ public final class Main {
   if(flags.contains("--pair")){
    Console c=System.console();if(c==null)throw new IllegalStateException("Run --pair in an interactive terminal");
    String url=c.readLine("MegaSkill gateway HTTPS origin: ").trim();
-   URI u=URI.create(url);if(!u.getScheme().equals("https")||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null||!(u.getPath().isEmpty()||u.getPath().equals("/")))throw new IllegalArgumentException("Use HTTPS origin");
-   char[] raw=c.readPassword("Paste device credential: ");String token=new String(raw).trim();Arrays.fill(raw,'\0');
-   if(!token.matches("[a-f0-9-]{72}"))throw new IllegalArgumentException("Invalid credential");
-   privateWrite(home.resolve("pair.json"),JSON.writeValueAsString(Map.of("origin",url.replaceAll("/$",""),"token",token)));System.err.println("Paired locally. Restart the agent.");return;
+   char[] raw=c.readPassword("Paste device credential: ");if(raw==null)return;String token=new String(raw).trim();Arrays.fill(raw,'\0');
+   savePair(home,url,token);System.err.println("Paired locally. Restart the agent.");return;
   }
+  boolean desktop=flags.contains("--desktop");
+  try{serve(flags,home,desktop);}catch(Exception e){
+   System.err.println("Startup failed: "+e.getClass().getSimpleName());e.printStackTrace(System.err);
+   if(desktop&&!java.awt.GraphicsEnvironment.isHeadless()){
+    javax.swing.SwingUtilities.invokeAndWait(()->javax.swing.JOptionPane.showMessageDialog(null,"MegaSkill could not start. See "+home.resolve("agent.log"),"MegaSkill",javax.swing.JOptionPane.ERROR_MESSAGE));
+    System.exit(1);
+   }throw e;
+  }
+ }
+ private static void serve(List<String> flags,Path home,boolean desktop)throws Exception{
   // One process per home; protect the index and endpoint from duplicate launches.
   try(var lockChannel=java.nio.channels.FileChannel.open(home.resolve("agent.lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);var lock=lockChannel.tryLock()){
    if(lock==null)throw new IllegalStateException("MegaSkill is already running");
-   try(Knowledge knowledge=new Knowledge(root(),home)){
+   if(desktop)desktopLog(home);
+   CountDownLatch stop=new CountDownLatch(1),finished=new CountDownLatch(1);
+   Thread hook=new Thread(()->{stop.countDown();try{finished.await(45,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}},"megaskill-shutdown");
+   Runtime.getRuntime().addShutdownHook(hook);
+   DesktopTray tray=null;
+   try{
+    if(desktop)tray=DesktopTray.open(home,root(),flags,stop::countDown);
+    try(Knowledge knowledge=new Knowledge(root(),home)){
+    if(stop.getCount()==0)return;
     String localToken=UUID.randomUUID().toString()+UUID.randomUUID();
     HttpServer http=HttpServer.create(new InetSocketAddress("127.0.0.1",0),16);
     ExecutorService pool=Executors.newFixedThreadPool(4);
@@ -93,15 +122,26 @@ public final class Main {
      JsonNode req=JSON.readTree(body);byte[] result=JSON.writeValueAsBytes(invoke(knowledge,req.path("name").asText(),req.path("arguments"),true));
      ex.getResponseHeaders().set("Content-Type","application/json");ex.sendResponseHeaders(200,result.length);ex.getResponseBody().write(result);
     }catch(Exception e){try{ex.sendResponseHeaders(400,-1);}catch(Exception ignored){}}finally{ex.close();}});
-    http.start();privateWrite(home.resolve("endpoint.json"),JSON.writeValueAsString(Map.of("port",http.getAddress().getPort(),"token",localToken)));
     Relay relay=null;
-    if(Files.isRegularFile(home.resolve("pair.json"))&&!flags.contains("--offline")){
+    try{
+    http.start();privateWrite(home.resolve("endpoint.json"),JSON.writeValueAsString(Map.of("port",http.getAddress().getPort(),"token",localToken)));
+    if(tray!=null)tray.ready(knowledge);
+    else if(Files.isRegularFile(home.resolve("pair.json"))&&!flags.contains("--offline")){
      JsonNode pair=JSON.readTree(Files.readString(home.resolve("pair.json")));relay=new Relay(knowledge,pair,flags.contains("--allow-remote-writes"));relay.start();
     }
     System.err.println("MegaSkill ready. Library: "+knowledge.root+"; local MCP via --stdio. Remote writes "+(flags.contains("--allow-remote-writes")?"enabled":"disabled"));
-    CountDownLatch stop=new CountDownLatch(1);Relay finalRelay=relay;
-    Runtime.getRuntime().addShutdownHook(new Thread(()->{if(finalRelay!=null)finalRelay.close();http.stop(1);pool.shutdownNow();try{Files.deleteIfExists(home.resolve("endpoint.json"));}catch(IOException ignored){}stop.countDown();}));
     stop.await();
+    }finally{
+     if(tray!=null)tray.close();
+     if(relay!=null)relay.close();
+     http.stop(1);pool.shutdownNow();pool.awaitTermination(10,TimeUnit.SECONDS);
+     Files.deleteIfExists(home.resolve("endpoint.json"));
+    }
+    }
+   }finally{
+    if(tray!=null)tray.close();
+    finished.countDown();
+    try{Runtime.getRuntime().removeShutdownHook(hook);}catch(IllegalStateException ignored){}
    }
   }
  }

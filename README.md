@@ -1,6 +1,13 @@
 # MegaSkill
 Local-first, scalable knowledge for AI agents. One native Java agent, one optional Cloudflare MCP gateway, no browser extension. Source-only MVP (0.1.0); build and live end-to-end validation required before production.
 
+## Windows — one-step setup
+Clone this repository and double-click setup.bat, or run this single command from Command Prompt:
+```
+git clone https://github.com/ilinic/MegaSkill.git && call MegaSkill\setup.bat
+```
+Requires an installed JDK 21 or newer (JAVA_HOME or PATH). The script uses installed Maven or downloads the pinned Apache Maven 3.9.11 ZIP with SHA-512 verification into local app data. It builds and tests locally, starts javaw without a console, and shows an AWT system tray icon while the model initializes. The first start opens the MegaSkill account page; sign in, create a device credential and paste it into the dialog. Cancel to use local MCP without pairing. Right-click the tray icon to open the library, connect/reconnect the account, enable remote edits, trigger indexing, view status or log, or exit. Remote edits require a one-time explicit opt-in and are saved locally. No separate GUI process, administrator privileges, Python, Docker or browser extension required. To update, exit the agent from the tray, pull changes and run setup.bat again; it will not rebuild over a running agent.
+
 ## Local use
 Requires Java 21+ and Maven 3.9+ to build. The first startup downloads a pinned, checksum-verified multilingual E5-small ONNX model and tokenizer; DJL may also fetch its native tokenizer library. No OpenAI API key. CPU embeddings, Lucene hybrid search (HNSW + BM25/RRF), Tika extraction and filesystem-based versioned writes. Originals stay in your chosen skill folder. Retrieved passages are sent to the requesting AI.
 ```sh
@@ -31,4 +38,4 @@ See [gateway deployment instructions](gateway/README.md). After deploy, sign in 
 list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. Search returns source path, hash and UTF-16 character offset in extracted text (not PDF page number). Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
 
 ## Status
-Initial source implementation. No live Cloudflare deployment, production OAuth, bundled installer or verified cross-client compatibility yet. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
+Initial source implementation. Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Windows desktop setup is source-based; native Windows tray and full remote-client compatibility require smoke testing. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.

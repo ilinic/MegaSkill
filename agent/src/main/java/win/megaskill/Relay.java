@@ -8,7 +8,10 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class Relay implements AutoCloseable {
- private final Knowledge knowledge;private final URI url;private final String token;private final boolean writable;
+ private final Knowledge knowledge;private final URI url;private final String token;private volatile boolean writable;
+ private volatile String state="Connecting";
+ String state(){return state;}
+ void setWritable(boolean value){writable=value;}
  private final AtomicBoolean closed=new AtomicBoolean();
  private final ExecutorService calls=new ThreadPoolExecutor(2,4,30,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16));
  private final ScheduledExecutorService heartbeat=Executors.newSingleThreadScheduledExecutor();
@@ -25,10 +28,11 @@ final class Relay implements AutoCloseable {
   var client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();long delay=1000;
   while(!closed.get())try{
    Listener listener=new Listener();WebSocket ws=client.newWebSocketBuilder().header("Authorization","Bearer "+token).connectTimeout(Duration.ofSeconds(15)).buildAsync(url,listener).join();
-   current=ws;System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;
+   if(closed.get()){ws.abort();break;}
+   current=ws;state="Connected";System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;state="Reconnecting";
   }catch(Exception e){Throwable cause=e;while(cause.getCause()!=null&&cause.getCause()!=cause)cause=cause.getCause();
-   if(cause instanceof WebSocketHandshakeException w&&(w.getResponse().statusCode()==401||w.getResponse().statusCode()==403)){System.err.println("Gateway credential revoked or refused; pair again.");break;}
-   System.err.println("Gateway disconnected; reconnecting");
+   if(cause instanceof WebSocketHandshakeException w&&(w.getResponse().statusCode()==401||w.getResponse().statusCode()==403)){state="Credential refused - pair again";System.err.println("Gateway credential revoked or refused; pair again.");break;}
+   state="Reconnecting";System.err.println("Gateway disconnected; reconnecting");
   }finally{WebSocket ws=current;current=null;if(ws!=null)ws.abort();if(!closed.get()){try{Thread.sleep(delay+ThreadLocalRandom.current().nextLong(250));}catch(InterruptedException e){Thread.currentThread().interrupt();break;}delay=Math.min(30000,delay*2);}}
  }
  private final class Listener implements WebSocket.Listener {
@@ -55,5 +59,5 @@ final class Relay implements AutoCloseable {
    synchronized(sendLock){if(!ws.isOutputClosed())ws.sendText(value,true).join();}
   }catch(Exception e){ws.abort();}
  }
- public void close(){closed.set(true);if(current!=null)current.abort();if(thread!=null)thread.interrupt();heartbeat.shutdownNow();calls.shutdownNow();}
+ public void close(){closed.set(true);state="Disconnected";if(current!=null)current.abort();if(thread!=null)thread.interrupt();heartbeat.shutdownNow();calls.shutdownNow();}
 }

@@ -1,0 +1,72 @@
+# Windows per-user bootstrap. No admin privileges, no global software changes.
+$ErrorActionPreference = 'Stop'
+$repo = $PSScriptRoot
+Set-Location -LiteralPath $repo
+$homeDir = if ($env:MEGASKILL_HOME) { $env:MEGASKILL_HOME } else { Join-Path $env:LOCALAPPDATA 'MegaSkill' }
+$homeDir = [IO.Path]::GetFullPath($homeDir)
+$env:MEGASKILL_HOME = $homeDir
+if (-not $env:MEGASKILL_SKILLS) { $env:MEGASKILL_SKILLS = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'MegaSkills' }
+New-Item -ItemType Directory -Force -Path $homeDir,$env:MEGASKILL_SKILLS | Out-Null
+
+# Never overwrite the JAR while the agent is running or stop an ongoing indexing job.
+$lock = $null
+try {
+    $lock = [IO.File]::Open((Join-Path $homeDir 'agent.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $lock.Lock(0,1)
+    $lock.Unlock(0,1)
+} catch [IO.IOException] {
+    Write-Host 'MegaSkill appears to be running. Exit from its tray menu before rebuilding.'
+    exit 0
+} finally { if ($lock) { $lock.Dispose() } }
+
+$jdk = $null
+$candidates = @()
+if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME 'bin\javac.exe') }
+$cmd = Get-Command javac.exe -ErrorAction SilentlyContinue
+if ($cmd) { $candidates += $cmd.Source }
+foreach ($javac in $candidates) {
+    if (-not (Test-Path -LiteralPath $javac)) { continue }
+    $version = (& $javac -version 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -and $version -match 'javac\s+(\d+)' -and [int]$Matches[1] -ge 21) {
+        $bin = Split-Path -Parent $javac
+        if (Test-Path (Join-Path $bin 'javaw.exe')) { $jdk = Split-Path -Parent $bin; break }
+    }
+}
+if (-not $jdk) { throw 'Java JDK 21 or newer is required. Set JAVA_HOME to the installed JDK and run setup.bat again.' }
+$env:JAVA_HOME = $jdk
+$env:PATH = "$(Join-Path $jdk 'bin');$env:PATH"
+$javaw = Join-Path $jdk 'bin\javaw.exe'
+
+$maven = Get-Command mvn.cmd -ErrorAction SilentlyContinue
+if ($maven) { $mvn = $maven.Source } else {
+    # Pinned Apache Maven distribution, official SHA-512, local cache only.
+    $toolsDir = Join-Path $homeDir 'tools'
+    $mvnHome = Join-Path $toolsDir 'apache-maven-3.9.11'
+    $mvn = Join-Path $mvnHome 'bin\mvn.cmd'
+    if (-not (Test-Path -LiteralPath $mvn)) {
+        New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+        $temp = Join-Path $toolsDir ("maven-download-" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $temp | Out-Null
+        try {
+            $zip = Join-Path $temp 'maven.zip'
+            Write-Host 'Downloading Apache Maven 3.9.11...'
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.zip' -OutFile $zip
+            $expected = '03e2d65d4483a3396980629f260e25cac0d8b6f7f2791e4dc20bc83f9514db8d0f05b0479e699a5f34679250c49c8e52e961262ded468a20de0be254d8207076'
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA512).Hash -ne $expected) { throw 'Maven checksum mismatch' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $temp
+            if (Test-Path -LiteralPath $mvnHome) { throw 'Incomplete Maven cache. Remove the cached Maven folder and retry.' }
+            Move-Item -LiteralPath (Join-Path $temp 'apache-maven-3.9.11') -Destination $mvnHome
+        } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+Write-Host 'Building and testing MegaSkill...'
+& $mvn -B -f (Join-Path $repo 'agent\pom.xml') clean package
+if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit code $LASTEXITCODE" }
+$jar = Join-Path $repo 'agent\target\megaskill.jar'
+if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
+# javaw has no console. DesktopTray owns the application lifecycle and log.
+Start-Process -FilePath $javaw -ArgumentList @('-jar', ('"' + $jar + '"'), '--desktop') -WorkingDirectory $repo
+Write-Host 'MegaSkill launched. Look for its icon in the Windows notification area (including hidden icons).'
+Write-Host "Knowledge: $env:MEGASKILL_SKILLS"
+Write-Host "Log: $(Join-Path $homeDir 'agent.log')"
