@@ -26,3 +26,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Audit production npm dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - name: Audit development dependencies
+        if: always()
+        run: npm audit --audit-level=high
