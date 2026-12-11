@@ -1,6 +1,9 @@
 # MegaSkill
 Local-first, scalable knowledge for AI agents. One native Java agent, one optional Cloudflare MCP gateway, no browser extension. Source-only MVP (0.1.0); build and live end-to-end validation required before production.
 
+## Developer handoff
+Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
+
 ## Windows — one-step setup
 Clone this repository and double-click setup.bat, or run this single command from Command Prompt:
 ```
@@ -29,7 +32,7 @@ Local MCP clients (Codex, Claude Code, Antigravity) use stdio:
 Start the primary agent separately. The stdio adapter uses a private authenticated loopback connection to that single process; no duplicate index/model. Configure using each client's actual config syntax.
 
 ## Windows scripts
-Run `build_agent.bat` to build locally, `start_agent.bat --offline` for local-only mode, or `start_agent.bat --allow-remote-writes` after pairing. `test_all.bat` runs Java and Worker tests. `deploy_gateway.bat` deploys the configured Worker from your computer after tests and remote migrations. GitHub Actions only runs tests and TypeScript checks; no package, release, deployment or artifact publication.
+Run `build_agent.bat` to build locally, `start_agent.bat --offline` for local-only mode, or `start_agent.bat --allow-remote-writes` after pairing. `test_all.bat` runs Java and Worker tests. `deploy_gateway.bat` deploys the configured Worker from your computer after tests and remote migrations. GitHub Actions only runs tests, TypeScript/PowerShell checks and audits; no package, release, deployment or artifact publication. Cloudflare has a separate Git-connected deployment for the Worker.
 
 ## Remote use
 See [gateway deployment instructions](gateway/README.md). After deploy, sign in on the site, create a device credential, run `java -jar agent/target/megaskill.jar --pair` in a terminal, paste HTTPS origin and credential, then restart using `--serve`. Connect the same account in your MCP-capable AI client through OAuth. Local remote writes are disabled by default: use `--allow-remote-writes` to allow authorized connected clients to modify knowledge. No arbitrary OS commands; credentials must stay private. One active device per account. No requirement for paid Cloudflare tier, but quotas apply.

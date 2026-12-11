@@ -1,0 +1,53 @@
+# Development and operations
+Baseline: December 11, 2026. Production was deployed and Google login verified during initial setup. Verify live state before further changes.
+
+## Windows
+From CMD:
+```bat
+git clone https://github.com/ilinic/MegaSkill.git && call MegaSkill\setup.bat
+```
+JDK >=21 must already be installed and discoverable through JAVA_HOME or PATH. Setup uses existing Maven or a pinned SHA-512-checked Apache Maven ZIP in local app data; runs clean package with tests, then launches javaw --desktop. No admin rights or cloud API keys. First initialization needs network for dependencies and the pinned model/tokenizer; the native DJL tokenizer can also fetch its runtime. Wait for tray state, open account, sign in, create credential and paste into GUI; cancel for local-only use. Remote edits default off; allow via tray only for trusted AI clients. Re-pair replaces the previous device. Google OAuth still in Testing with owner's account registered. Subsequent start_agent.bat without args uses existing JAR. To update: Exit tray -> git pull -> setup.bat. Don't build over a running agent.
+
+For CLI/diagnostics:
+```bat
+build_agent.bat
+start_agent.bat --offline
+java -jar agent\target\megaskill.jar --pair
+java -jar agent\target\megaskill.jar --stdio
+test_all.bat
+```
+STDIO is an MCP adapter to already-running agent, not a second model. Configure host-specific MCP syntax with absolute JAR path and same MEGASKILL_HOME. Online clients must support remote MCP OAuth; plan/host compatibility must be tested independently.
+
+## Local tests
+```sh
+mvn -B -f agent/pom.xml test
+cd gateway
+npm ci
+npm run check
+npm test
+npm audit --omit=dev --audit-level=high
+npm audit --audit-level=high
+```
+Node 22+. GitHub Actions runs the above tests/checks/audits, plus Windows PowerShell syntax and Java tests. No CI packaging/releases/deploy. Local Worker: copy gateway/.dev.vars.example to .dev.vars and use fresh dev credentials, npm run db:local, npm run dev. Never use production credentials for tests.
+
+## Existing production (do not recreate)
+- Repository: ilinic/MegaSkill, main. Domain onmcp.run registered at Spaceship; DNS delegated to gene.ns.cloudflare.com and john.ns.cloudflare.com. Cloudflare Free zone was activated.
+- Worker: megaskill, production environment, custom domain https://megaskill.onmcp.run; source gateway/. Configuration gateway/wrangler.jsonc. Production D1 megaskill ID 946f4737-a713-4d72-9f89-b27bd71e936b (not secret). Durable Object binding AGENT_ROOMS -> AgentRoom. Auth and device migrations already applied and recorded in d1_migrations.
+- Google Cloud project megaskill-517403, separate Web OAuth client. Callback https://megaskill.onmcp.run/api/auth/callback/google. Google test audience; public launch not yet complete. GOOGLE_CLIENT_ID configured; GOOGLE_CLIENT_SECRET and BETTER_AUTH_SECRET kept in encrypted Worker secrets. Never paste secret values into docs, repo, logs or chat. keep_vars preserves dashboard vars.
+- Cloudflare Git integration was configured for main, root directory gateway, build checks npm run check && npm test, deployment npx wrangler deploy --env production; preview builds off. This is separate from GitHub Actions. Only change production with owner authorization. Manual option: deploy_gateway.bat from authorized local Wrangler account. It checks config, runs checks/tests, applies pending remote D1 migrations, deploys. Existing database/Google project/ResearchTube must not be overwritten.
+
+Health: https://megaskill.onmcp.run/health
+Account: https://megaskill.onmcp.run/account
+MCP: https://megaskill.onmcp.run
+Discovery: https://megaskill.onmcp.run/.well-known/oauth-protected-resource
+Issuer metadata: https://megaskill.onmcp.run/.well-known/oauth-authorization-server/api/auth
+
+## Smoke test checklist
+1. Fresh Windows clone, setup.bat; verify Java/Maven paths, actual model download/hash, tokenizer load, tray icon, no console after launch.
+2. Create a disposable test skill with SKILL.md and small Russian/English files. Check local STDIO initialize, list, get, search; compare meaningful retrieval.
+3. Create/replace/append/delete disposable text with expected_version; check stale version fails, changed/deleted chunks disappear and restart preserves index.
+4. Google sign-in, create device credential, pair from tray, check Connected. Use an authorized MCP host to call get_status, list and search. Verify write denied until opt-in. Test two accounts isolated, offline/reconnect and token revocation without touching real user knowledge.
+5. Confirm exit frees singleton lock and local endpoint, next start uses cached data. Verify latest Cloudflare deployment and audit before public release.
+
+## Troubleshooting
+Tray hidden: expand Windows notification area. No startup: check %LOCALAPPDATA%/MegaSkill/agent.log and setup console, Java 21+, native runtime, model checksums and network. Existing process: Exit from tray, do not force-kill during index writes. Offline gateway: verify account pairing and /health, review connection state. No results: confirm folder contains SKILL.md, supported formats and indexing complete; check error status. Version conflict: reread file/version, do not blindly retry. Do not post secrets or private document content in bug reports.
