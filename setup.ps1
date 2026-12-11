@@ -22,14 +22,16 @@ try {
 
 $jdk = $null
 $candidates = @()
-if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME 'bin\javac.exe') }
+# JAVA_HOME may be stale, point at an older JDK or contain literal quotes ("C:\..."): never let it stop the search.
+$javaHome = if ($env:JAVA_HOME) { $env:JAVA_HOME.Trim().Trim('"').Trim() } else { '' }
+if ($javaHome) { $candidates += ($javaHome.TrimEnd('\') + '\bin\javac.exe') }
 $cmd = Get-Command javac.exe -ErrorAction SilentlyContinue
 if ($cmd) { $candidates += $cmd.Source }
 # JDKs downloaded by IntelliJ IDEA (or placed manually) under %USERPROFILE%\.jdks, newest first.
 $jdks = Join-Path $env:USERPROFILE '.jdks'
 if (Test-Path -LiteralPath $jdks) { $candidates += Get-ChildItem -LiteralPath $jdks -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'bin\javac.exe' } }
 foreach ($javac in $candidates) {
-    if (-not (Test-Path -LiteralPath $javac)) { continue }
+    try { if (-not (Test-Path -LiteralPath $javac)) { continue } } catch { continue }
     $version = (& $javac -version 2>&1 | Out-String)
     if ($LASTEXITCODE -eq 0 -and $version -match 'javac\s+(\d+)' -and [int]$Matches[1] -ge 21) {
         $bin = Split-Path -Parent $javac
