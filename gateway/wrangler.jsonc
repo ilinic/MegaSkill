@@ -58,7 +58,7 @@
         {
           "binding": "DB",
           "database_name": "megaskill",
-          "database_id": "00000000-0000-0000-0000-000000000000",
+          "database_id": "946f4737-a713-4d72-9f89-b27bd71e936b",
           "migrations_dir": "migrations"
         }
       ],
