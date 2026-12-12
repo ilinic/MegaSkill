@@ -93,3 +93,5 @@ Windows setup, real-model retrieval, file watching and gateway handshake were ve
 See [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md). Local serving JVM records bounded asynchronous performance traces, queue/lock waits, retrieval/index phases and detected version conflicts. No document or query content in performance logs.
 
 Run `setup.bat report` for an offline JSON summary of latency percentiles and bottlenecks. Set `MEGASKILL_PERF_LOG=0` before starting the agent to disable recording for comparison.
+
+Local builds now use a thin `agent/target/megaskill.jar` and `agent/target/lib/`. Keep them together; existing MCP JAR paths remain valid. `setup.bat` skips unchanged verified builds, incrementally rebuilds changed sources, and performs a clean build when required. Parallel test JVMs and downloads are bounded; console output and build.log remain available.

@@ -49,6 +49,68 @@ function Invoke-LoggedMaven {
     }
 }
 
+# Cache only successful, self-checked builds. Fingerprint actual sources, shared
+# resources, POM and JDK identity; documentation-only changes do not rebuild.
+function Get-BuildInputs {
+    param([string]$RepoPath, [string]$JdkPath)
+    $paths = @('agent\pom.xml')
+    foreach ($dir in @('agent\src','shared','agent\.mvn','.mvn')) {
+        $absolute = Join-Path $RepoPath $dir
+        if (Test-Path -LiteralPath $absolute) {
+            $paths += Get-ChildItem -LiteralPath $absolute -Recurse -File | ForEach-Object {
+                $_.FullName.Substring($RepoPath.Length + 1)
+            }
+        }
+    }
+    $entries = @($paths | Sort-Object -Unique | ForEach-Object {
+        [pscustomobject]@{ path = $_; hash = (Get-FileHash -LiteralPath (Join-Path $RepoPath $_) -Algorithm SHA256).Hash }
+    })
+    $release = Join-Path $JdkPath 'release'
+    $java = $JdkPath
+    if (Test-Path -LiteralPath $release) { $java += '|' + (Get-FileHash -LiteralPath $release -Algorithm SHA256).Hash }
+    return [pscustomobject]@{ schema = 1; jdk = $java; inputs = $entries }
+}
+function Get-BuildPlan {
+    param($Current, $Previous, [bool]$OutputValid)
+    if (-not $Previous -or $Previous.schema -ne $Current.schema -or $Previous.jdk -ne $Current.jdk) { return 'clean' }
+    $old = @{}
+    foreach ($entry in $Previous.inputs) { $old[$entry.path] = $entry.hash }
+    $changed = $false
+    foreach ($entry in $Current.inputs) {
+        if (-not $old.ContainsKey($entry.path) -or $old[$entry.path] -ne $entry.hash) {
+            if ($entry.path -eq 'agent\pom.xml' -or $entry.path -match '(^|\\)\.mvn\\') { return 'clean' }
+            $changed = $true
+        }
+        $old.Remove($entry.path)
+    }
+    # Deleted/renamed source or resource files must not leave stale output.
+    if ($old.Count -gt 0) { return 'clean' }
+    if (-not $OutputValid) { return 'clean' }
+    if ($changed) { return 'incremental' }
+    return 'cached'
+}
+function Get-BuildOutputs {
+    param([string]$TargetPath)
+    $jarFile = Join-Path $TargetPath 'megaskill.jar'
+    $libPath = Join-Path $TargetPath 'lib'
+    if (-not (Test-Path -LiteralPath $jarFile -PathType Leaf) -or -not (Test-Path -LiteralPath $libPath -PathType Container)) { return $null }
+    $libs = @(Get-ChildItem -LiteralPath $libPath -File -Filter '*.jar' | Sort-Object Name)
+    if ($libs.Count -eq 0) { return $null }
+    $result = @([pscustomobject]@{ path = 'megaskill.jar'; size = (Get-Item -LiteralPath $jarFile).Length; hash = (Get-FileHash -LiteralPath $jarFile -Algorithm SHA256).Hash })
+    foreach ($lib in $libs) {
+        $result += [pscustomobject]@{ path = 'lib/' + $lib.Name; size = $lib.Length; hash = $lib.LastWriteTimeUtc.Ticks.ToString() }
+    }
+    return ,$result
+}
+function Test-BuildOutputs {
+    param($Previous, $Actual)
+    if (-not $Previous -or -not $Actual -or $Previous.Count -ne $Actual.Count) { return $false }
+    for ($i = 0; $i -lt $Actual.Count; $i++) {
+        if ($Previous[$i].path -ne $Actual[$i].path -or $Previous[$i].size -ne $Actual[$i].size -or $Previous[$i].hash -ne $Actual[$i].hash) { return $false }
+    }
+    return $true
+}
+
 # Windows may keep the old JAR open after the tray has exited: e.g. a local
 # MCP stdio adapter has its own JVM and does not hold agent.lock.
 function Wait-BuildFiles {
@@ -56,7 +118,7 @@ function Wait-BuildFiles {
     while ($true) {
         $blocked = @()
         if (Test-Path -LiteralPath $target) {
-            foreach ($file in (Get-ChildItem -LiteralPath $target -File -Filter '*.jar')) {
+            foreach ($file in (Get-ChildItem -LiteralPath $target -Recurse -File -Filter '*.jar')) {
                 $handle = $null
                 try {
                     $handle = [IO.File]::Open($file.FullName, 'Open', 'ReadWrite', 'None')
@@ -119,7 +181,6 @@ if ($Mode -eq 'update') {
     if (-not $buildLock) { return }
 }
 try {
-if ($Mode -eq 'update' -and -not (Wait-BuildFiles)) { return }
 $jdk = $null
 $candidates = @()
 # JAVA_HOME may be stale, point at an older JDK or contain literal quotes ("C:\..."): never let it stop the search.
@@ -150,6 +211,21 @@ if ($Mode -eq 'report') {
     if ($LASTEXITCODE -ne 0) { throw "Performance report failed with exit code $LASTEXITCODE" }
     return
 }
+$targetPath = Join-Path $repo 'agent\target'
+$stampPath = Join-Path $targetPath '.megaskill-build.json'
+$inputs = Get-BuildInputs -RepoPath $repo -JdkPath $jdk
+$previous = $null
+if (Test-Path -LiteralPath $stampPath) {
+    try { $previous = Get-Content -LiteralPath $stampPath -Raw | ConvertFrom-Json } catch { $previous = $null }
+}
+$plan = Get-BuildPlan -Current $inputs -Previous $previous -OutputValid (Test-BuildOutputs -Previous $previous.outputs -Actual (Get-BuildOutputs -TargetPath $targetPath))
+Write-Host "Build plan: $plan"
+if ($plan -eq 'cached') {
+    Write-Host 'Java sources and dependencies unchanged. Reusing verified build.'
+} else {
+if (-not (Wait-BuildFiles)) { return }
+# Invalidate the previous successful stamp before any build writes.
+if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force }
 $maven = Get-Command mvn.cmd -ErrorAction SilentlyContinue
 if ($maven) { $mvn = $maven.Source } else {
     # Pinned Apache Maven distribution, official SHA-512, local cache only.
@@ -181,7 +257,18 @@ if (Test-Path -LiteralPath $buildLog) {
 Write-Host 'Building and testing MegaSkill...'
 Write-Host "Full Maven output: $buildLog"
 $buildTimer = [Diagnostics.Stopwatch]::StartNew()
-$buildExit = Invoke-LoggedMaven -Executable $mvn -MavenArguments @('-B','-e','-f',(Join-Path $repo 'agent\pom.xml'),'clean','package') -LogPath $buildLog
+$cores = [Environment]::ProcessorCount
+$forks = [Math]::Max(1,[Math]::Min(4,$cores))
+try {
+    $freeMiB = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory / 1024
+    $forks = [Math]::Max(1,[Math]::Min($forks,[int][Math]::Floor($freeMiB / 768)))
+} catch { $forks = [Math]::Min(2,$forks) }
+$downloads = [Math]::Max(5,[Math]::Min(16,$cores))
+Write-Host "Logical CPUs: $cores; test JVMs: $forks; dependency download threads: $downloads"
+$mavenArgs = @('-B','-e',"-DforkCount=$forks",'-DreuseForks=true',"-Dmaven.artifact.threads=$downloads",'-f',(Join-Path $repo 'agent\pom.xml'))
+if ($plan -eq 'clean') { $mavenArgs += 'clean' }
+$mavenArgs += 'package'
+$buildExit = Invoke-LoggedMaven -Executable $mvn -MavenArguments $mavenArgs -LogPath $buildLog
 Write-Host ("Maven elapsed: {0:hh\:mm\:ss}" -f $buildTimer.Elapsed)
 if ($buildExit -ne 0) {
     if (Test-Path -LiteralPath $buildLog) {
@@ -193,10 +280,17 @@ if ($buildExit -ne 0) {
     throw "Maven failed with exit code $buildExit. Full log: $buildLog"
 }
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
-# Verify the packaged JAR (multi-release Lucene, vector index, ONNX Runtime natives) before launching the tray.
+# Verify the thin JAR and its external runtime libraries before launching the tray.
 Write-Host 'Checking packaged Java agent (Lucene and ONNX Runtime)...'
+$checkTimer = [Diagnostics.Stopwatch]::StartNew()
 & (Join-Path $jdk 'bin\java.exe') -jar $jar --check
 if ($LASTEXITCODE -ne 0) { throw "Packaged agent self-check failed with exit code $LASTEXITCODE" }
+Write-Host ("Self-check elapsed: {0:hh\:mm\:ss}" -f $checkTimer.Elapsed)
+$outputs = Get-BuildOutputs -TargetPath $targetPath
+if (-not $outputs) { throw 'Runtime libraries missing after build' }
+$inputs | Add-Member -NotePropertyName outputs -NotePropertyValue $outputs
+$inputs | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $stampPath -Encoding UTF8
+}
 } finally {
     if ($buildLock) { $buildLock.Dispose() }
 }

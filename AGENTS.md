@@ -24,3 +24,5 @@ Read ROADMAP for the latest verified baseline and next priorities. Windows first
 Performance diagnostics: read docs/DIAGNOSTICS.md before modifying concurrency. Keep producer path nonblocking with bounded memory and disk, no raw content/credentials. Measure wait and hold separately; don't change locking strategy until traces and benchmarks show the bottleneck.
 
 Windows rebuild safety: the main agent lock is not enough to detect stdio JVMs. Preserve the preflight check for target JAR locks, explicit user close/retry, and full Maven build.log; never force-kill Java or delete library/index files to resolve build errors.
+
+Local packaging is thin JAR + target/lib, not Shade. Preserve the stable megaskill.jar MCP path and successful-build fingerprint; no clean on ordinary changed sources, clean on dependency/JDK changes, removed inputs or invalid outputs. Do not turn packaging into CI jobs. Windows bootstrap tests use fixtures, not actual Maven packaging.

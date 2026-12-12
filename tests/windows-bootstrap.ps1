@@ -73,6 +73,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     $jar = Join-Path $target 'megaskill.jar'
     Set-Content -LiteralPath $jar -Value 'fixture'
+    Set-Content -LiteralPath (Join-Path $checkout 'agent\pom.xml') -Value '<project/>'
     $heldJar = [IO.File]::Open($jar,'Open','Read','Read')
     try {
         $p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $child + '"'),'-AfterUpdate') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -RedirectStandardInput $stdin -PassThru
@@ -100,7 +101,43 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
     $code = Invoke-LoggedMaven -Executable $fake -MavenArguments @() -LogPath $log
     $logged = Get-Content -LiteralPath $log -Raw
     if ($code -ne 7 -or $logged -notmatch '\[INFO\] compile' -or $logged -notmatch '\[ERROR\] native stderr' -or $logged -notmatch '\[INFO\] final output') { throw "Maven output/exit code capture failed: $code / $logged" }
-    Write-Host 'Bootstrap update, dirty guard, agent lock, JAR lock and Maven logging OK'
+    # Inspect cache planning without building or downloading real libraries.
+    foreach ($name in @('Get-BuildInputs','Get-BuildPlan','Get-BuildOutputs','Test-BuildOutputs')) {
+        $helper = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+        if (-not $helper) { throw "Missing build helper $name" }
+        . ([scriptblock]::Create($helper.Extent.Text))
+    }
+    $jdkFixture = Join-Path $temp 'jdk'
+    New-Item -ItemType Directory -Path $jdkFixture | Out-Null
+    Set-Content -LiteralPath (Join-Path $jdkFixture 'release') -Value 'JAVA_VERSION=21'
+    $src = Join-Path $checkout 'agent\src'
+    New-Item -ItemType Directory -Path $src | Out-Null
+    $source = Join-Path $src 'Example.java'
+    Set-Content -LiteralPath $source -Value 'class Example {}'
+    $first = Get-BuildInputs -RepoPath $checkout -JdkPath $jdkFixture
+    if ((Get-BuildPlan $first $null $false) -ne 'clean') { throw 'Initial build must be clean' }
+    if ((Get-BuildPlan $first $first $true) -ne 'cached') { throw 'Identical inputs must be cached' }
+    if ((Get-BuildPlan $first $first $false) -ne 'clean') { throw 'Missing outputs must rebuild' }
+    Set-Content -LiteralPath $source -Value 'class Example { int n; }'
+    $changed = Get-BuildInputs -RepoPath $checkout -JdkPath $jdkFixture
+    if ((Get-BuildPlan $changed $first $true) -ne 'incremental') { throw 'Source changes must be incremental' }
+    Remove-Item -LiteralPath $source
+    $removed = Get-BuildInputs -RepoPath $checkout -JdkPath $jdkFixture
+    if ((Get-BuildPlan $removed $changed $true) -ne 'clean') { throw 'Deleted source must trigger clean' }
+    Set-Content -LiteralPath (Join-Path $checkout 'agent\pom.xml') -Value '<project>changed</project>'
+    $depChanged = Get-BuildInputs -RepoPath $checkout -JdkPath $jdkFixture
+    if ((Get-BuildPlan $depChanged $removed $true) -ne 'clean') { throw 'POM changes must trigger clean' }
+    $lib = Join-Path $target 'lib'
+    New-Item -ItemType Directory -Path $lib | Out-Null
+    $dep = Join-Path $lib 'fixture.jar'
+    Set-Content -LiteralPath $dep -Value 'library'
+    $output1 = Get-BuildOutputs $target
+    if (-not (Test-BuildOutputs $output1 (Get-BuildOutputs $target))) { throw 'Output inventory must match' }
+    Remove-Item -LiteralPath $dep
+    if (Test-BuildOutputs $output1 (Get-BuildOutputs $target)) { throw 'Missing dependency was not detected' }
+    Write-Host 'Bootstrap, JAR guard, Maven logging and incremental build planning OK'
+    # The fake native command deliberately exited 7; clear LASTEXITCODE for CI.
+    $global:LASTEXITCODE = 0
 } finally {
     $env:MEGASKILL_HOME = $oldHome
     $env:MEGASKILL_SKILLS = $oldSkills

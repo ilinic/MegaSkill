@@ -18,7 +18,7 @@ Cloudflare handles identity, device routing and transient request/results. It do
 ## Code map
 | File/module | Responsibility |
 |---|---|
-| agent/pom.xml | Java 21, Maven, Lucene 9, ONNX Runtime, DJL tokenizers, Tika, Jackson, JUnit; shaded JAR packaging locally. The shaded manifest must keep `Multi-Release: true`: Lucene's Java 21 MMapDirectory provider lives in META-INF/versions/21 |
+| agent/pom.xml | Java 21, Maven, Lucene 9, ONNX Runtime, DJL tokenizers, Tika, Jackson, JUnit; thin JAR with external runtime libraries, incremental local builds. The shaded manifest must keep `Multi-Release: true`: Lucene's Java 21 MMapDirectory provider lives in META-INF/versions/21 |
 | Main.java | CLI modes (incl. `--check` packaged self-check), singleton lock, loopback authentication and HTTP, UTF-8 STDIO JSON-RPC, pair config, lifecycle |
 | DesktopTray.java | AWT TrayIcon; status = dot colour (green ready+connected, amber starting/indexing/not connected, red errors or refused credential) and tooltip. Right-click: Swing JPopupMenu with custom-painted left-aligned items (Open knowledge folder, Account and status..., Exit), positioned inside the screen work area via an invisible owner window (native AWT tray menus ignore display scaling). Left click or the menu opens the MegaSkill window: model (download %), library, index, account state, credential field + Connect, account page, folder and log buttons |
 | Knowledge.java | file scan, extraction, chunking, Lucene index and search, tool operations |
