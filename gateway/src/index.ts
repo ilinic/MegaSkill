@@ -1,6 +1,7 @@
 import {createAuth,browserUser,MCP_AUTH_SCOPES} from "./auth";
 import {mcpResponse} from "./mcp";
 import {page,ui} from "./pages";
+import {guides,sitemap} from "./guides";
 import {type Env,origin,json,digest,secret,bearer,room,readBytes,PublicError,errorResponse} from "./types";
 export {AgentRoom} from "./room";
 const authPaths=new Set(["/get-session","/sign-in/social","/sign-out","/jwks","/oauth2/authorize","/oauth2/token","/oauth2/register","/oauth2/consent","/oauth2/continue","/oauth2/introspect","/oauth2/revoke","/oauth2/userinfo","/oauth2/logout","/.well-known/oauth-authorization-server","/.well-known/openid-configuration"]);
@@ -13,6 +14,11 @@ async function route(req:Request,env:Env):Promise<Response>{
  if(p==="/health")return json({service:"MegaSkill",version:"0.1.0",status:"ok"});
  if(p==="/.well-known/oauth-protected-resource")return json({resource:base,authorization_servers:[base+"/api/auth"],scopes_supported:MCP_AUTH_SCOPES,bearer_methods_supported:["header"]});
  if(p==="/ui.js")return ui();
+ if(req.method==="GET"||req.method==="HEAD"){
+  if(p==="/robots.txt")return new Response("User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /account\nDisallow: /consent\nDisallow: /sign-in\nDisallow: /relay\nSitemap: "+base+"/sitemap.xml\n",{headers:{"Content-Type":"text/plain;charset=utf-8"}});
+  if(p==="/sitemap.xml")return new Response(sitemap(env),{headers:{"Content-Type":"application/xml;charset=utf-8"}});
+  if(p.startsWith("/guides/")){const guide=guides.find(g=>p==="/guides/"+g.slug);return guide?page("guide:"+guide.slug,env):new Response(null,{status:404});}
+ }
  if(p==="/"&&req.method==="GET"&&!/application\/json|text\/event-stream/i.test(req.headers.get("Accept")||""))return page("home",env);
  if(p==="/sign-in"||p==="/consent")return page(p.slice(1),env);
  if(p==="/relay"&&req.method==="GET"){

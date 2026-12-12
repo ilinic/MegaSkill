@@ -1,6 +1,8 @@
-# MegaSkill
+# MegaSkill — Local AI Agent Knowledge Base & MCP Semantic Search
 
-**Give your AI skills a knowledge base that grows with every project.**
+**Give your Agent Skills a knowledge base that grows with every project.**
+
+MegaSkill is an open-source local RAG and persistent agent knowledge system with automatic document indexing, CPU embeddings and hybrid vector search. Share a growing document library across compatible MCP clients without a paid vector store or embedding API key.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Java 21+](https://img.shields.io/badge/Java-21%2B-orange)
@@ -46,6 +48,15 @@ flowchart LR
 The gateway routes authorized requests to the local agent; it does not host the document corpus. Retrieved passages travel to the requesting AI, through the gateway for remote clients.
 
 **Project status:** early working implementation, version 0.1.0. Windows setup, local retrieval and a paired OpenAI MCP client have been exercised; broader interoperability, security and large-library benchmarks remain open. See [verified results and roadmap](docs/ROADMAP.md).
+
+## Technical guides
+
+- [Agent Skills with expandable knowledge and vector search](docs/agent-skills.md)
+- [Local RAG without embedding API keys or cloud vector storage](docs/local-rag.md)
+- [Shared persistent knowledge for multiple AI agents](docs/multi-agent-memory.md)
+- [Open-source MCP knowledge base server for AI agents](docs/mcp-knowledge-base.md)
+- [Automatic document indexing with local multilingual embeddings](docs/local-embeddings.md)
+- [A local alternative to managed cloud vector stores](docs/vector-store-alternative.md)
 
 ## Developer handoff
 Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
