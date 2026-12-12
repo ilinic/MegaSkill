@@ -40,8 +40,11 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
     function InvokeBootstrap {
         $p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $child + '"')) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -RedirectStandardInput $stdin -PassThru
         try {
+            $null = $p.Handle # retain process handle before exit (Windows PowerShell 5.1)
             if (-not $p.WaitForExit(15000)) { $p.Kill(); throw 'Fixture bootstrap timed out' }
-            return $p.ExitCode
+            $code = $p.ExitCode
+            if ($null -eq $code) { throw 'Fixture process exit code unavailable' }
+            return $code
         } finally { $p.Dispose() }
     }
     $code = InvokeBootstrap
@@ -56,7 +59,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
         $held.Lock(0,1)
         $code = InvokeBootstrap
         $busyOutput = (Get-Content $stdout -Raw) + (Get-Content $stderr -Raw)
-        if ($code -ne 0 -or $busyOutput -notmatch 'Close MegaSkill using Exit') { throw "Busy guard failed: $busyOutput" }
+        if ($code -ne 0 -or $busyOutput -notmatch 'Close MegaSkill using Exit') { throw "Busy guard failed (exit $code): $busyOutput" }
         if (Test-Path (Join-Path $checkout 'updated.marker')) { throw 'Update ran while the agent lock was held' }
         if ((Get-Content $child -Raw) -notmatch 'Enter-AgentLock') { throw 'Source was pulled while the agent lock was held' }
     } finally { $held.Dispose() }
