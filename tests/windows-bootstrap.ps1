@@ -66,7 +66,26 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
     # Clean checkout must pull and invoke the newly downloaded bootstrap.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $checkout 'updated.marker'))) { throw 'Update/reload failed' }
-    Write-Host 'Bootstrap update and dirty guard OK'
+    # Test the case where the serving-agent lock is free but another process
+    # still has the JAR open. No Maven or real JAR is needed.
+    Copy-Item -LiteralPath $bootstrap -Destination $child -Force
+    $target = Join-Path $checkout 'agent\target'
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $jar = Join-Path $target 'megaskill.jar'
+    Set-Content -LiteralPath $jar -Value 'fixture'
+    $heldJar = [IO.File]::Open($jar,'Open','Read','Read')
+    try {
+        $p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $child + '"'),'-AfterUpdate') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -RedirectStandardInput $stdin -PassThru
+        try {
+            $null = $p.Handle
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'JAR guard fixture timed out' }
+            $code = $p.ExitCode
+        } finally { $p.Dispose() }
+        $output = (Get-Content $stdout -Raw) + (Get-Content $stderr -Raw)
+        if ($code -ne 0 -or $output -notmatch 'Cannot replace the existing JAR') { throw "JAR guard failed (exit $code): $output" }
+    } finally { $heldJar.Dispose() }
+    if ((Get-Content $jar -Raw).Trim() -ne 'fixture') { throw 'Locked JAR was modified' }
+    Write-Host 'Bootstrap update, dirty guard, agent lock and JAR lock OK'
 } finally {
     $env:MEGASKILL_HOME = $oldHome
     $env:MEGASKILL_SKILLS = $oldSkills

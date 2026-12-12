@@ -22,3 +22,5 @@ Run mvn -B -f agent/pom.xml test (add -Dmegaskill.integration=true [-Dmegaskill.
 Read ROADMAP for the latest verified baseline and next priorities. Windows first-run and small-corpus retrieval are already verified; focus on remaining remote authorization, revocation, reliability and scale checks rather than unnecessary new features. Do not assume model, tray, OAuth/MCP relay or scale are fully validated just because unit tests pass.
 
 Performance diagnostics: read docs/DIAGNOSTICS.md before modifying concurrency. Keep producer path nonblocking with bounded memory and disk, no raw content/credentials. Measure wait and hold separately; don't change locking strategy until traces and benchmarks show the bottleneck.
+
+Windows rebuild safety: the main agent lock is not enough to detect stdio JVMs. Preserve the preflight check for target JAR locks, explicit user close/retry, and full Maven build.log; never force-kill Java or delete library/index files to resolve build errors.
