@@ -98,6 +98,7 @@ public final class Main {
  public static void main(String[] args)throws Exception{
   List<String> flags=Arrays.asList(args);
   if(flags.contains("--check")){selfCheck();return;}
+  if(flags.contains("--perf-report")){PerfReport.print(home().resolve("diagnostics"));return;}
   Path home=home();Files.createDirectories(home);
   if(flags.contains("--stdio")){stdio();return;}
   if(flags.contains("--pair")){

@@ -91,3 +91,5 @@ Windows setup, real-model retrieval, file watching and gateway handshake were ve
 
 ## Performance diagnostics
 See [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md). Local serving JVM records bounded asynchronous performance traces, queue/lock waits, retrieval/index phases and detected version conflicts. No document or query content in performance logs.
+
+Run `perf_report.bat` for an offline JSON summary of latency percentiles and bottlenecks. Set `MEGASKILL_PERF_LOG=0` before starting the agent to disable recording for comparison.

@@ -32,7 +32,7 @@ final class PerfLog implements AutoCloseable {
  private final Thread writer;
  private final String run=java.util.UUID.randomUUID().toString();
  private OutputStream out;
- private long bytes;
+ private long bytes,reportedDropped,reportedLost;
  record Trace(String id,String client,String source,String tool,String target){}
  record Event(long ts,String run,String request,String client,String source,String tool,String target,
               String thread,String phase,long wait_us,long run_us,long count,long queued,long active,String outcome){}
@@ -42,6 +42,7 @@ final class PerfLog implements AutoCloseable {
   writer=new Thread(this::loop,"megaskill-perf-writer");writer.setDaemon(true);writer.setPriority(Thread.MIN_PRIORITY);
  }
  static PerfLog start(Path home){
+  if("0".equals(System.getenv("MEGASKILL_PERF_LOG")))return null;
   return open(home.resolve("diagnostics"),CAPACITY,FILES,FILE_BYTES,FLUSH_MS);
  }
  static synchronized PerfLog open(Path dir,int capacity,int files,long fileBytes,long flushMs){
@@ -136,7 +137,7 @@ final class PerfLog implements AutoCloseable {
    while(n<capacity&&(e=queue.poll())!=null){slots.release();n++;write(e);}
    write(new Event(System.currentTimeMillis(),run,"","","","","","megaskill-perf-writer","logger.flush",
      0,0,dropped.get(),capacity-slots.availablePermits(),lost.get(),"cumulative"));
-   if(out!=null)out.flush();written.addAndGet(n);
+   if(out!=null)out.flush();written.addAndGet(n);reportedDropped=dropped.get();reportedLost=lost.get();
   }catch(Exception ex){
    lost.addAndGet(n); // conservative: entire failed batch may have been lost
    if(out!=null)try{out.close();}catch(IOException ignored){}finally{out=null;}
@@ -146,7 +147,7 @@ final class PerfLog implements AutoCloseable {
   try{
    while(!closing.get()){
     try{Thread.sleep(flushMs);}catch(InterruptedException ignored){}
-    if(!queue.isEmpty()||dropped.get()>0)flushBatch();
+    if(!queue.isEmpty()||dropped.get()!=reportedDropped||lost.get()!=reportedLost)flushBatch();
    }
    // Producers are disabled; drain any remaining events on orderly exit.
    while(!queue.isEmpty()){flushBatch();if(out==null&& !queue.isEmpty()){Event e;while((e=queue.poll())!=null){slots.release();lost.incrementAndGet();}break;}}
