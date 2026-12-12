@@ -6,16 +6,16 @@ From CMD:
 ```bat
 git clone https://github.com/ilinic/MegaSkill.git && call MegaSkill\setup.bat
 ```
-JDK >=21 must already be installed and discoverable through JAVA_HOME, PATH or %USERPROFILE%\.jdks (newest first; a JAVA_HOME that points at an older JDK, does not exist or contains literal quotes is skipped, not fatal). Setup uses existing Maven or a pinned SHA-512-checked Apache Maven ZIP in local app data; runs clean package with tests, then `java -jar megaskill.jar --check` (packaged self-check: multi-release Lucene classes, vector index I/O, ONNX Runtime natives; no network or model), then launches javaw --add-modules jdk.incubator.vector --desktop. No admin rights or cloud API keys. First initialization needs network for dependencies and the pinned model/tokenizer; the native DJL tokenizer can also fetch its runtime. Wait for tray state, open account, sign in, create credential and paste into GUI; cancel for local-only use. Remote text edits are enabled for the paired OAuth-authorized account; connect only trusted AI clients. Re-pair replaces the previous device. Google OAuth still in Testing with owner's account registered. Subsequent start_agent.bat without args uses existing JAR. To update: Exit tray -> git pull -> setup.bat. Don't build over a running agent.
+JDK >=21 must already be installed and discoverable through JAVA_HOME, PATH or %USERPROFILE%\.jdks (newest first; a JAVA_HOME that points at an older JDK, does not exist or contains literal quotes is skipped, not fatal). Setup uses existing Maven or a pinned SHA-512-checked Apache Maven ZIP in local app data; runs clean package with tests, then `java -jar megaskill.jar --check` (packaged self-check: multi-release Lucene classes, vector index I/O, ONNX Runtime natives; no network or model), then launches javaw --add-modules jdk.incubator.vector --desktop. No admin rights or cloud API keys. First initialization needs network for dependencies and the pinned model/tokenizer; the native DJL tokenizer can also fetch its runtime. Wait for tray state, open account, sign in, create credential and paste into GUI; cancel for local-only use. Remote text edits are enabled for the paired OAuth-authorized account; connect only trusted AI clients. Re-pair replaces the previous device. Google OAuth still in Testing with owner's account registered. For all subsequent launches, run setup.bat. It waits for a clean Exit from the tray, checks the OS lock again on Enter (Q cancels), checks main and tracked changes, pulls origin/main with --ff-only, reloads the updated bootstrap, holds the agent lock through build/self-check, then releases it before javaw launch. It never force-kills Java, resets Git or deploys Cloudflare.
 
 For CLI/diagnostics:
 ```bat
-build_agent.bat
-start_agent.bat --offline
+mvn -B -f agent\pom.xml clean package
+java -jar agent\target\megaskill.jar --serve --offline
 java -jar agent\target\megaskill.jar --pair
 java -jar agent\target\megaskill.jar --stdio
 java -jar agent\target\megaskill.jar --check
-test_all.bat
+setup.bat report
 ```
 STDIO is an MCP adapter to already-running agent, not a second model. Configure host-specific MCP syntax with absolute JAR path and same MEGASKILL_HOME. Online clients must support remote MCP OAuth; plan/host compatibility must be tested independently.
 
@@ -37,7 +37,7 @@ Node 22+. GitHub Actions runs the above tests/checks/audits, plus Windows PowerS
 - Repository: ilinic/MegaSkill, main. Domain onmcp.run registered at Spaceship; DNS delegated to gene.ns.cloudflare.com and john.ns.cloudflare.com. Cloudflare Free zone was activated.
 - Worker: megaskill, production environment, custom domain https://megaskill.onmcp.run; source gateway/. Configuration gateway/wrangler.jsonc. Production D1 megaskill ID 946f4737-a713-4d72-9f89-b27bd71e936b (not secret). Durable Object binding AGENT_ROOMS -> AgentRoom. Auth and device migrations already applied and recorded in d1_migrations.
 - Google Cloud project megaskill-517403, separate Web OAuth client. Callback https://megaskill.onmcp.run/api/auth/callback/google. Google test audience; public launch not yet complete. GOOGLE_CLIENT_ID configured; GOOGLE_CLIENT_SECRET and BETTER_AUTH_SECRET kept in encrypted Worker secrets. Never paste secret values into docs, repo, logs or chat. keep_vars preserves dashboard vars.
-- Cloudflare Git integration was configured for main, root directory gateway, build checks npm run check && npm test, deployment npx wrangler deploy --env production; preview builds off. This is separate from GitHub Actions. Only change production with owner authorization. Manual option: deploy_gateway.bat from authorized local Wrangler account. It checks config, runs checks/tests, applies pending remote D1 migrations, deploys. Existing database/Google project/ResearchTube must not be overwritten.
+- Cloudflare Git integration was configured for main, root directory gateway, build checks npm run check && npm test, deployment npx wrangler deploy --env production; preview builds off. This is separate from GitHub Actions. Only change production with owner authorization. Manual option from an authorized local Wrangler account: verify production D1 ID and custom domain in gateway/wrangler.jsonc, then from gateway/ run npm ci, npm run check, npm test, npm run db:remote and npm run deploy, stopping on any failure. Normal setup.bat does not deploy. Existing database/Google project/ResearchTube must not be overwritten.
 
 Health: https://megaskill.onmcp.run/health
 Account: https://megaskill.onmcp.run/account

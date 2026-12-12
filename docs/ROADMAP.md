@@ -28,7 +28,7 @@ Also fixed: Knowledge.close() interrupted Lucene I/O (`ClosedChannelException`/`
 ## Priorities for next agent
 | ID | Priority | Status | Task / acceptance |
 |---|---|---|---|
-| MS-01 | P0 | Mostly done | Owner to confirm the new tray menu, the MegaSkill window (credential paste -> Connected) and Exit -> restart from start_agent.bat on the real library. |
+| MS-01 | P0 | Mostly done | Owner to confirm the new tray menu, the MegaSkill window (credential paste -> Connected) and Exit -> update/restart from setup.bat on the real library. |
 | MS-02 | P0 | Done (small set) | Extend the relevance set (more documents, PDFs/DOCX, recall@k) before tuning chunking or RRF weights. |
 | MS-03 | P0 | Open | End-to-end remote: owner pairs the device, then an authorized MCP host calls get_status/list/search; unauthorized calls, second account isolation, reconnect, revocation, remote write with version check, ambiguous write timeout. Risk to check: the gateway answers initialize/tools/list without auth and returns 401 only on tools/call; some hosts start OAuth only on a 401 at connect time. |
 | MS-04 | P1 | Done | Skill-relative paths in every response, query truncation, matched_by. Remaining: SKILL.md outranks content documents in search_knowledge (exclude or down-weight it; get_skill already returns it), stable pagination under concurrent edits, page/heading citations for PDFs. |
@@ -45,3 +45,5 @@ For parallel work: choose task ID/module, document the current commit and accept
 
 ## Diagnostics follow-up
 Bounded asynchronous performance telemetry added; verify unit tests and live traces. Next: automated p50/p95/p99 report, concurrent stress tests with 3/10/50/100 agents and background indexing, measure diagnostics overhead, then decide whether to change locking/model scheduling. Trace only detected races/conflicts; no guarantee of race freedom.
+
+Windows workflow simplified to one BAT entry point: setup.bat (safe update/build/start), setup.bat report (read-only diagnostics). The former build/start/test/deploy/report BAT wrappers have been removed. Verify interactive update on the owner's Windows checkout; no forced termination or source reset.

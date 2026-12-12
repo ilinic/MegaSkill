@@ -32,8 +32,7 @@ Cloudflare handles identity, device routing and transient request/results. It do
 | gateway/src/mcp.ts | stateless Streamable HTTP MCP adapter |
 | gateway/src/pages.ts | website, login, consent and account UI |
 | gateway/migrations/ | D1 auth/device schema |
-| setup.bat / setup.ps1 | local Windows bootstrap and javaw launch |
-| start_agent.bat | fast tray restart; argument-bearing CLI invocation remains available |
+| setup.bat / setup.ps1 | sole Windows entry point; wait for clean exit, pull main, local build/self-check, javaw launch; report mode is read-only |
 
 ## Storage
 Default Windows setup resolves the actual Documents folder and creates MegaSkills within it. CLI defaults to user.home/Documents/MegaSkills unless MEGASKILL_SKILLS overrides it. MEGASKILL_HOME defaults to LOCALAPPDATA/MegaSkill on Windows and ~/.megaskill elsewhere.

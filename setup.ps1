@@ -1,5 +1,5 @@
 # Windows per-user bootstrap. No admin privileges, no global software changes.
-param([switch]$StartOnly)
+param([ValidateSet('update','report')][string]$Mode = 'update', [switch]$AfterUpdate)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 Set-Location -LiteralPath $repo
@@ -9,17 +9,55 @@ $env:MEGASKILL_HOME = $homeDir
 if (-not $env:MEGASKILL_SKILLS) { $env:MEGASKILL_SKILLS = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'MegaSkills' }
 New-Item -ItemType Directory -Force -Path $homeDir,$env:MEGASKILL_SKILLS | Out-Null
 
-# Never overwrite the JAR while the agent is running or stop an ongoing indexing job.
-$lock = $null
-try {
-    $lock = [IO.File]::Open((Join-Path $homeDir 'agent.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
-    $lock.Lock(0,1)
-    $lock.Unlock(0,1)
-} catch [IO.IOException] {
-    Write-Host 'MegaSkill appears to be running. Exit from its tray menu before rebuilding.'
-    exit 0
-} finally { if ($lock) { $lock.Dispose() } }
+# Lock the same byte range covered by the Java FileChannel's exclusive lock.
+# A stale lock file is harmless; only a currently held OS lock matters.
+function Enter-AgentLock {
+    while ($true) {
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open((Join-Path $homeDir 'agent.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+            $stream.Lock(0,1)
+            return $stream
+        } catch [IO.IOException] {
+            if ($stream) { $stream.Dispose() }
+            Write-Host ''
+            Write-Host 'Close MegaSkill using Exit in its tray menu. Wait for it to finish saving.' -ForegroundColor Yellow
+            Write-Host 'If it is already closed, check that no other setup is running and the lock file is accessible.'
+            $answer = Read-Host 'Press Enter to check again, or Q to cancel'
+            if ($answer -match '^(q|quit)$') { return $null }
+        }
+    }
+}
 
+if ($Mode -eq 'update' -and -not $AfterUpdate) {
+    $lock = Enter-AgentLock
+    if (-not $lock) { return }
+    try {
+        $git = Get-Command git.exe -ErrorAction Stop
+        $branch = & $git.Source branch --show-current
+        if ($LASTEXITCODE -ne 0 -or $branch -ne 'main') { throw 'Switch this checkout to main before running setup.bat.' }
+        $dirty = & $git.Source status --porcelain --untracked-files=no
+        if ($LASTEXITCODE -ne 0) { throw 'Could not inspect Git working tree.' }
+        if ($dirty) { throw 'Tracked local changes detected. Commit or stash them before updating; setup will not overwrite them.' }
+        Write-Host 'Updating MegaSkill from origin/main...'
+        & $git.Source pull --ff-only origin main
+        if ($LASTEXITCODE -ne 0) { throw 'Git update failed. No build or launch performed.' }
+    } finally {
+        $lock.Dispose()
+    }
+    # Load the newly pulled bootstrap rather than rebuilding with yesterday's script.
+    & (Join-Path $repo 'setup.ps1') -Mode update -AfterUpdate
+    return
+}
+
+# Check again after pulling, and hold the lock throughout build and self-check.
+# Report mode only reads diagnostics and deliberately does not acquire the agent lock.
+$buildLock = $null
+if ($Mode -eq 'update') {
+    $buildLock = Enter-AgentLock
+    if (-not $buildLock) { return }
+}
+try {
 $jdk = $null
 $candidates = @()
 # JAVA_HOME may be stale, point at an older JDK or contain literal quotes ("C:\..."): never let it stop the search.
@@ -44,7 +82,12 @@ $env:PATH = "$(Join-Path $jdk 'bin');$env:PATH"
 $javaw = Join-Path $jdk 'bin\javaw.exe'
 
 $jar = Join-Path $repo 'agent\target\megaskill.jar'
-if (-not $StartOnly -or -not (Test-Path -LiteralPath $jar)) {
+if ($Mode -eq 'report') {
+    if (-not (Test-Path -LiteralPath $jar)) { throw 'Run setup.bat to build MegaSkill first.' }
+    & (Join-Path $jdk 'bin\java.exe') -jar $jar --perf-report
+    if ($LASTEXITCODE -ne 0) { throw "Performance report failed with exit code $LASTEXITCODE" }
+    return
+}
 $maven = Get-Command mvn.cmd -ErrorAction SilentlyContinue
 if ($maven) { $mvn = $maven.Source } else {
     # Pinned Apache Maven distribution, official SHA-512, local cache only.
@@ -71,11 +114,13 @@ if ($maven) { $mvn = $maven.Source } else {
 Write-Host 'Building and testing MegaSkill...'
 & $mvn -B -f (Join-Path $repo 'agent\pom.xml') clean package
 if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit code $LASTEXITCODE" }
-}
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
 # Verify the packaged JAR (multi-release Lucene, vector index, ONNX Runtime natives) before launching the tray.
 & (Join-Path $jdk 'bin\java.exe') -jar $jar --check
 if ($LASTEXITCODE -ne 0) { throw "Packaged agent self-check failed with exit code $LASTEXITCODE" }
+} finally {
+    if ($buildLock) { $buildLock.Dispose() }
+}
 # javaw has no console. DesktopTray owns the application lifecycle and log.
 # Vector API speeds up Lucene HNSW search; incubator module ships with every JDK 21+.
 Start-Process -FilePath $javaw -ArgumentList @('--add-modules', 'jdk.incubator.vector', '-jar', ('"' + $jar + '"'), '--desktop') -WorkingDirectory $repo

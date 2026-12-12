@@ -47,5 +47,8 @@ jobs:
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'setup.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
           if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
+      - name: Test Windows update bootstrap without packaging
+        shell: powershell
+        run: ./tests/windows-bootstrap.ps1
       - name: Java tests on Windows
         run: mvn -B -f agent/pom.xml test
