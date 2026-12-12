@@ -57,3 +57,5 @@ Tray hidden: expand Windows notification area (Windows 11 registers the icon und
 
 ### Windows Maven clean fails to delete megaskill.jar
 The serving agent lock does not cover local stdio adapter JVMs. Exit the tray, close any local MCP clients using the JAR, and retry the setup prompt. It checks existing target JARs with exclusive file access and lists candidate MegaSkill Java PIDs, never kills them. File permission errors can also cause the prompt. Full Maven errors are in MEGASKILL_HOME/build.log (default %LOCALAPPDATA%/MegaSkill/build.log), with one previous log retained. Do not delete knowledge or indexes to fix a build lock.
+
+Maven output is streamed line by line to the console and build.log simultaneously, including native stderr. Maven's real exit status is preserved. The console also prints total elapsed build time and the separate packaged-JAR self-check stage. Do not use Maven -l alone because it hides the live output.

@@ -29,6 +29,26 @@ function Enter-AgentLock {
     }
 }
 
+# Stream every Maven line to the console AND the log. Windows PowerShell 5.1
+# represents native stderr as ErrorRecord objects; do not stop on these.
+function Invoke-LoggedMaven {
+    param([string]$Executable, [string[]]$MavenArguments, [string]$LogPath)
+    $writer = New-Object System.IO.StreamWriter($LogPath, $false, [System.Text.Encoding]::UTF8)
+    try {
+        $writer.AutoFlush = $true
+        $ErrorActionPreference = 'Continue'
+        & $Executable @MavenArguments 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            $writer.WriteLine($line)
+            Write-Host $line
+        }
+        $code = $LASTEXITCODE
+        return $code
+    } finally {
+        $writer.Dispose()
+    }
+}
+
 # Windows may keep the old JAR open after the tray has exited: e.g. a local
 # MCP stdio adapter has its own JVM and does not hold agent.lock.
 function Wait-BuildFiles {
@@ -160,8 +180,9 @@ if (Test-Path -LiteralPath $buildLog) {
 }
 Write-Host 'Building and testing MegaSkill...'
 Write-Host "Full Maven output: $buildLog"
-& $mvn -B -e -l $buildLog -f (Join-Path $repo 'agent\pom.xml') clean package
-$buildExit = $LASTEXITCODE
+$buildTimer = [Diagnostics.Stopwatch]::StartNew()
+$buildExit = Invoke-LoggedMaven -Executable $mvn -MavenArguments @('-B','-e','-f',(Join-Path $repo 'agent\pom.xml'),'clean','package') -LogPath $buildLog
+Write-Host ("Maven elapsed: {0:hh\:mm\:ss}" -f $buildTimer.Elapsed)
 if ($buildExit -ne 0) {
     if (Test-Path -LiteralPath $buildLog) {
         Write-Host 'Maven error summary:'
@@ -173,6 +194,7 @@ if ($buildExit -ne 0) {
 }
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Agent JAR not found after build' }
 # Verify the packaged JAR (multi-release Lucene, vector index, ONNX Runtime natives) before launching the tray.
+Write-Host 'Checking packaged Java agent (Lucene and ONNX Runtime)...'
 & (Join-Path $jdk 'bin\java.exe') -jar $jar --check
 if ($LASTEXITCODE -ne 0) { throw "Packaged agent self-check failed with exit code $LASTEXITCODE" }
 } finally {

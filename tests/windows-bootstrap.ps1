@@ -85,7 +85,22 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
         if ($code -ne 0 -or $output -notmatch 'Cannot replace the existing JAR') { throw "JAR guard failed (exit $code): $output" }
     } finally { $heldJar.Dispose() }
     if ((Get-Content $jar -Raw).Trim() -ne 'fixture') { throw 'Locked JAR was modified' }
-    Write-Host 'Bootstrap update, dirty guard, agent lock and JAR lock OK'
+    # Exercise the real output helper using a tiny fake native command.
+    # No Maven package/build is performed in CI.
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($bootstrap,[ref]$tokens,[ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'Bootstrap syntax invalid' }
+    $fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-LoggedMaven'},$true)
+    if (-not $fn) { throw 'Maven logging helper missing' }
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $fake = Join-Path $temp 'fake-maven.cmd'
+    @('@echo off','echo [INFO] compile','echo [ERROR] native stderr 1>&2','echo [INFO] final output','exit /b 7') | Set-Content -LiteralPath $fake -Encoding ASCII
+    $log = Join-Path $temp 'fake-build.log'
+    $code = Invoke-LoggedMaven -Executable $fake -MavenArguments @() -LogPath $log
+    $logged = Get-Content -LiteralPath $log -Raw
+    if ($code -ne 7 -or $logged -notmatch '\[INFO\] compile' -or $logged -notmatch '\[ERROR\] native stderr' -or $logged -notmatch '\[INFO\] final output') { throw "Maven output/exit code capture failed: $code / $logged" }
+    Write-Host 'Bootstrap update, dirty guard, agent lock, JAR lock and Maven logging OK'
 } finally {
     $env:MEGASKILL_HOME = $oldHome
     $env:MEGASKILL_SKILLS = $oldSkills
