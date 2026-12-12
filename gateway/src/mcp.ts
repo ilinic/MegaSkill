@@ -2,13 +2,13 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema,ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { authenticateMcp,MCP_AUTH_SCOPES,type Auth } from "./auth";
-import { type Env,PublicError,json,readJson,origin,room } from "./types";
+import { type Env,PublicError,json,readJson,origin,room,digest } from "./types";
 import { tools,names } from "./catalog";
 export async function mcpResponse(req:Request,env:Env,auth:Auth){
  if(req.method!=="POST")return new Response(null,{status:405,headers:{Allow:"POST"}});
  const body=await readJson(req) as any;
- let userId:string|undefined;
- if(body?.method==="tools/call")try{userId=(await authenticateMcp(req,env,auth)).userId;}catch(e){
+ let userId:string|undefined,clientFingerprint="";
+ if(body?.method==="tools/call")try{const identity=await authenticateMcp(req,env,auth);userId=identity.userId;if(identity.clientId)clientFingerprint=(await digest(identity.userId+"\0"+identity.clientId)).slice(0,16);}catch(e){
   if(!(e instanceof PublicError))throw e;
   return json({jsonrpc:"2.0",id:body.id??null,error:{code:-32001,message:e.message}},e.status,e.status===401||e.status===403?{"WWW-Authenticate":`Bearer resource_metadata="${origin(env)}/.well-known/oauth-protected-resource", scope="${MCP_AUTH_SCOPES.join(" ")}"`}:undefined);
  }
@@ -17,7 +17,7 @@ export async function mcpResponse(req:Request,env:Env,auth:Auth){
  server.setRequestHandler(CallToolRequestSchema,async({params})=>{
   try{
    if(!userId||!names.has(params.name))throw new PublicError("INVALID_TOOL","Unknown tool or unauthorized.");
-   const r=await room(env,userId).fetch(new Request("https://room.internal/dispatch",{method:"POST",headers:{"Content-Type":"application/json","X-User-Id":userId},body:JSON.stringify({name:params.name,arguments:params.arguments??{}})}));
+   const r=await room(env,userId).fetch(new Request("https://room.internal/dispatch",{method:"POST",headers:{"Content-Type":"application/json","X-User-Id":userId},body:JSON.stringify({name:params.name,arguments:params.arguments??{},client:clientFingerprint})}));
    const result=await r.json() as Record<string,unknown>;
    return {content:[{type:"text" as const,text:JSON.stringify(result)}],structuredContent:result,isError:!r.ok||Boolean(result.error)};
   }catch(e){return {content:[{type:"text" as const,text:JSON.stringify({error:e instanceof PublicError?e.message:"Request failed; inspect state before retrying."})}],isError:true};}

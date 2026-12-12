@@ -69,12 +69,13 @@ public final class Main {
   // MCP stdio is UTF-8 JSON; on Windows System.out would use the console/ANSI code page and turn Cyrillic into '?'.
   PrintStream out=new PrintStream(new FileOutputStream(FileDescriptor.out),true,java.nio.charset.StandardCharsets.UTF_8);
   HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+  String clientId=UUID.randomUUID().toString();
   try(BufferedReader in=new BufferedReader(new InputStreamReader(System.in,java.nio.charset.StandardCharsets.UTF_8))){
    String line;while((line=in.readLine())!=null){if(line.length()>MAX)continue;JsonNode req;
     try{req=JSON.readTree(line);}catch(Exception e){out.println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");continue;}
     Object res=rpc(req,(name,args)->{
      try{JsonNode ep=JSON.readTree(Files.readString(home().resolve("endpoint.json")));int port=ep.path("port").asInt();if(port<1||port>65535)throw new IOException();
-      var r=client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/call")).header("Authorization","Bearer "+ep.path("token").asText()).header("Content-Type","application/json").timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("name",name,"arguments",args)))).build(),HttpResponse.BodyHandlers.ofString());
+      var r=client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/call")).header("Authorization","Bearer "+ep.path("token").asText()).header("X-MegaSkill-Client",clientId).header("Content-Type","application/json").timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("name",name,"arguments",args)))).build(),HttpResponse.BodyHandlers.ofString());
       return JSON.readTree(r.body());
      }catch(Exception e){return Map.of("error","LOCAL_AGENT_UNAVAILABLE: start MegaSkill --serve");}
     });if(res!=null){out.println(JSON.writeValueAsString(res));out.flush();}
@@ -119,6 +120,7 @@ public final class Main {
   try(var lockChannel=java.nio.channels.FileChannel.open(home.resolve("agent.lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);var lock=lockChannel.tryLock()){
    if(lock==null)throw new IllegalStateException("MegaSkill is already running");
    if(desktop)desktopLog(home);
+   try(PerfLog perf=PerfLog.start(home)){
    CountDownLatch stop=new CountDownLatch(1),finished=new CountDownLatch(1);
    Thread hook=new Thread(()->{stop.countDown();try{finished.await(45,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}},"megaskill-shutdown");
    Runtime.getRuntime().addShutdownHook(hook);
@@ -129,15 +131,24 @@ public final class Main {
     if(stop.getCount()==0)return;
     String localToken=UUID.randomUUID().toString()+UUID.randomUUID();
     HttpServer http=HttpServer.create(new InetSocketAddress("127.0.0.1",0),16);
-    ExecutorService pool=Executors.newFixedThreadPool(4);
-    http.setExecutor(pool);
-    http.createContext("/call",ex->{try{
+    ThreadPoolExecutor pool=(ThreadPoolExecutor)Executors.newFixedThreadPool(4);
+    ThreadLocal<Long> queueWait=new ThreadLocal<>();
+    http.setExecutor(task->{long queued=PerfLog.now();pool.execute(()->{queueWait.set(PerfLog.elapsed(queued));try{task.run();}finally{queueWait.remove();}});});
+    http.createContext("/call",ex->{long arrived=PerfLog.now();try{
      String auth=ex.getRequestHeaders().getFirst("Authorization");
      boolean valid=auth!=null&&MessageDigest.isEqual(auth.getBytes(java.nio.charset.StandardCharsets.UTF_8),("Bearer "+localToken).getBytes(java.nio.charset.StandardCharsets.UTF_8));
      if(!valid||ex.getRequestHeaders().containsKey("Origin")||!ex.getRequestMethod().equals("POST")){ex.sendResponseHeaders(403,-1);return;}
      byte[] body=ex.getRequestBody().readNBytes(MAX+1);if(body.length>MAX){ex.sendResponseHeaders(413,-1);return;}
-     JsonNode req=JSON.readTree(body);byte[] result=JSON.writeValueAsBytes(invoke(knowledge,req.path("name").asText(),req.path("arguments"),true));
-     ex.getResponseHeaders().set("Content-Type","application/json");ex.sendResponseHeaders(200,result.length);ex.getResponseBody().write(result);
+     JsonNode req=JSON.readTree(body),args=req.path("arguments");String name=req.path("name").asText();
+     String target=PerfLog.target(args.path("skill").asText()+"/"+args.path("path").asText());
+     try(var trace=PerfLog.scope(UUID.randomUUID().toString(),ex.getRequestHeaders().getFirst("X-MegaSkill-Client"),"local",name,target)){
+      PerfLog.event("http.queue",queueWait.get()==null?0:queueWait.get(),PerfLog.elapsed(arrived),body.length,pool.getQueue().size(),pool.getActiveCount(),"received");
+      long began=PerfLog.now();Object value=invoke(knowledge,name,args,true);
+      PerfLog.event("request.run",0,PerfLog.elapsed(began),0,pool.getQueue().size(),pool.getActiveCount(),PerfLog.outcome(value));
+      byte[] result;try(var span=PerfLog.span("response.serialize")){result=JSON.writeValueAsBytes(value);span.count(result.length);}
+      try(var span=PerfLog.span("http.send")){ex.getResponseHeaders().set("Content-Type","application/json");ex.sendResponseHeaders(200,result.length);ex.getResponseBody().write(result);span.count(result.length);}
+      PerfLog.event("request.total",queueWait.get()==null?0:queueWait.get(),PerfLog.elapsed(arrived),result.length,pool.getQueue().size(),pool.getActiveCount(),PerfLog.outcome(value));
+     }
     }catch(Exception e){try{ex.sendResponseHeaders(400,-1);}catch(Exception ignored){}}finally{ex.close();}});
     Relay relay=null;
     try{
@@ -159,6 +170,7 @@ public final class Main {
     if(tray!=null)tray.close();
     finished.countDown();
     try{Runtime.getRuntime().removeShutdownHook(hook);}catch(IllegalStateException ignored){}
+   }
    }
   }
  }

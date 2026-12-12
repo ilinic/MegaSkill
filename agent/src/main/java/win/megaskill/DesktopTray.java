@@ -169,6 +169,7 @@ final class DesktopTray implements AutoCloseable {
   buttons.add(button("Open account page",()->browse(Main.DEFAULT_GATEWAY+"/account")));buttons.add(Box.createHorizontalStrut(8));
   buttons.add(button("Open knowledge folder",()->openPath(root)));buttons.add(Box.createHorizontalStrut(8));
   buttons.add(button("Open log",()->openPath(home.resolve("agent.log"))));
+  buttons.add(button("Diagnostics",()->openPath(home.resolve("diagnostics"))));
   c.gridy=row++;c.insets=new Insets(10,0,0,0);p.add(buttons,c);
   if(offline){credential.setEnabled(false);connect.setEnabled(false);}
   window.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent e){credential.setText("");message.setText(" ");}});

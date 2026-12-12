@@ -13,7 +13,7 @@ final class Relay implements AutoCloseable {
  String state(){return state;}
  void setWritable(boolean value){writable=value;}
  private final AtomicBoolean closed=new AtomicBoolean();
- private final ExecutorService calls=new ThreadPoolExecutor(2,4,30,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16));
+ private final ThreadPoolExecutor calls=new ThreadPoolExecutor(2,4,30,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16));
  private final ScheduledExecutorService heartbeat=Executors.newSingleThreadScheduledExecutor();
  private volatile WebSocket current;private volatile Listener currentListener;private Thread thread;
  // The gateway auto-answers "ping" with "pong"; without any inbound frame for this long the link is treated as dead.
@@ -30,7 +30,7 @@ final class Relay implements AutoCloseable {
  private void beat(){
   WebSocket ws=current;Listener l=currentListener;if(ws==null||l==null)return;
   // abort() does not invoke the listener, so release the connection loop explicitly.
-  if(System.currentTimeMillis()-lastInbound>STALE_MS||ws.isOutputClosed()){System.err.println("Gateway heartbeat lost; reconnecting");ws.abort();l.done.complete(null);return;}
+  if(System.currentTimeMillis()-lastInbound>STALE_MS||ws.isOutputClosed()){PerfLog.event("relay.connection",0,0,0,0,0,"heartbeat_lost");System.err.println("Gateway heartbeat lost; reconnecting");ws.abort();l.done.complete(null);return;}
   ws.sendText("ping",true).exceptionally(e->{ws.abort();l.done.complete(null);return null;});
  }
  private void loop(){
@@ -38,10 +38,10 @@ final class Relay implements AutoCloseable {
   while(!closed.get())try{
    Listener listener=new Listener();WebSocket ws=client.newWebSocketBuilder().header("Authorization","Bearer "+token).connectTimeout(Duration.ofSeconds(15)).buildAsync(url,listener).join();
    if(closed.get()){ws.abort();break;}
-   lastInbound=System.currentTimeMillis();currentListener=listener;current=ws;state="Connected";System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;currentListener=null;state="Reconnecting";
+   lastInbound=System.currentTimeMillis();currentListener=listener;current=ws;state="Connected";PerfLog.event("relay.connection",0,0,0,0,0,"connected");System.err.println("Gateway connected");delay=1000;listener.done.get();current=null;currentListener=null;state="Reconnecting";
   }catch(Exception e){int status=handshakeStatus(e);
    if(status==401||status==403){state="Credential refused - pair again";System.err.println("Gateway credential revoked or refused; pair again.");break;}
-   state="Reconnecting";System.err.println("Gateway disconnected"+(status>0?" (HTTP "+status+")":"")+"; reconnecting");
+   state="Reconnecting";PerfLog.event("relay.connection",0,0,status,0,0,"disconnected");System.err.println("Gateway disconnected"+(status>0?" (HTTP "+status+")":"")+"; reconnecting");
   }finally{WebSocket ws=current;current=null;if(ws!=null)ws.abort();if(!closed.get()){try{Thread.sleep(delay+ThreadLocalRandom.current().nextLong(250));}catch(InterruptedException e){Thread.currentThread().interrupt();break;}delay=Math.min(30000,delay*2);}}
  }
  /** HTTP status of a refused WebSocket upgrade. The JDK wraps it: CompletionException -> WebSocketHandshakeException -> CheckFailedException. */
@@ -55,9 +55,24 @@ final class Relay implements AutoCloseable {
    buffer.append(text);if(last){String msg=buffer.toString();buffer.setLength(0);if(!msg.equals("pong"))try{
     JsonNode req=Main.JSON.readTree(msg);String id=req.path("id").asText();
     if(!req.path("type").asText().equals("request")||!id.matches("[a-f0-9-]{36}"))throw new IllegalArgumentException();
-    if(!seen.add(id)){ws.request(1);return null;}if(seen.size()>10000){ws.abort();done.complete(null);return null;}
-    try{calls.submit(()->reply(ws,id,Main.invoke(knowledge,req.path("name").asText(),req.path("arguments"),writable)));}
-    catch(RejectedExecutionException e){reply(ws,id,Map.of("error","AGENT_BUSY; request not started"));}
+    String name=req.path("name").asText(),client=req.path("client").asText("");JsonNode args=req.path("arguments");
+    String target=PerfLog.target(args.path("skill").asText()+"/"+args.path("path").asText());
+    long received=PerfLog.now();
+    try(var trace=PerfLog.scope(id,client,"remote",name,target)){
+     if(!seen.add(id)){PerfLog.event("relay.duplicate",0,0,0,0,0,"duplicate");ws.request(1);return null;}
+     if(seen.size()>10000){ws.abort();done.complete(null);return null;}
+     PerfLog.event("relay.received",0,0,req.path("gateway_pending").asLong(0),calls.getQueue().size(),calls.getActiveCount(),"received");
+     try{calls.submit(()->{
+      try(var taskTrace=PerfLog.scope(id,client,"remote",name,target)){
+       long began=PerfLog.now();PerfLog.event("relay.queue",began-received,0,0,calls.getQueue().size(),calls.getActiveCount(),"started");
+       Object result=Main.invoke(knowledge,name,args,writable);
+       PerfLog.event("request.run",0,PerfLog.elapsed(began),0,calls.getQueue().size(),calls.getActiveCount(),PerfLog.outcome(result));
+       reply(ws,id,result);
+       PerfLog.event("request.total",began-received,PerfLog.elapsed(began),0,calls.getQueue().size(),calls.getActiveCount(),PerfLog.outcome(result));
+      }
+     });}
+     catch(RejectedExecutionException e){PerfLog.event("relay.rejected",0,0,0,calls.getQueue().size(),calls.getActiveCount(),"AGENT_BUSY");reply(ws,id,Map.of("error","AGENT_BUSY; request not started"));}
+    }
    }catch(Exception e){ws.abort();done.complete(null);return null;}}
    ws.request(1);return null;
   }
@@ -68,8 +83,8 @@ final class Relay implements AutoCloseable {
  private void reply(WebSocket ws,String id,Object result){
   try{String value=Main.JSON.writeValueAsString(Map.of("type","response","id",id,"result",result));
    if(value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>Main.MAX)value=Main.JSON.writeValueAsString(Map.of("type","response","id",id,"result",Map.of("error","Response too large")));
-   synchronized(sendLock){if(!ws.isOutputClosed())ws.sendText(value,true).join();}
-  }catch(Exception e){ws.abort();}
+   long waiting=PerfLog.now();synchronized(sendLock){try(var span=PerfLog.lockSpan("relay.send",waiting)){span.count(value.length());if(!ws.isOutputClosed())ws.sendText(value,true).join();else PerfLog.event("relay.send_failed",0,0,0,0,0,"socket_closed");}}
+  }catch(Exception e){PerfLog.event("relay.send_failed",0,0,0,0,0,"exception");ws.abort();}
  }
  public void close(){closed.set(true);state="Disconnected";WebSocket ws=current;if(ws!=null)ws.abort();if(thread!=null)thread.interrupt();heartbeat.shutdownNow();calls.shutdownNow();}
 }

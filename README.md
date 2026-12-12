@@ -88,3 +88,6 @@ list_skills, get_skill, list_documents, search_knowledge, read_document, create_
 
 ## Status
 Windows setup, real-model retrieval, file watching and gateway handshake were verified on the owner's PC on 11–12 December 2026. The owner also reported successful remote use from an OpenAI MCP client (see [roadmap](docs/ROADMAP.md)). Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Remaining tray interactions, remote security checks, additional client compatibility and large-library performance require further validation. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
+
+## Performance diagnostics
+See [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md). Local serving JVM records bounded asynchronous performance traces, queue/lock waits, retrieval/index phases and detected version conflicts. No document or query content in performance logs.

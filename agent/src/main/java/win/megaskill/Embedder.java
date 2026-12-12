@@ -45,9 +45,10 @@ final class Embedder implements AutoCloseable {
    Files.move(tmp,dest,StandardCopyOption.ATOMIC_MOVE);return dest;
   }finally{Files.deleteIfExists(tmp);}
  }
- synchronized int tokens(String input){return tokenizer.encode(input).getIds().length;}
- synchronized float[] embed(String input)throws Exception{
+ int tokens(String input){long waiting=PerfLog.now();synchronized(this){try(var span=PerfLog.lockSpan("onnx.tokenizer",waiting)){int n=tokenizer.encode(input).getIds().length;span.count(n);return n;}}}
+ float[] embed(String input)throws Exception{long waiting=PerfLog.now();synchronized(this){try(var span=PerfLog.lockSpan("onnx.embed",waiting)){
   Encoding e=tokenizer.encode(input);long[] ids=e.getIds(),mask=e.getAttentionMask();
+  span.count(ids.length);
   if(ids.length>512)throw new IllegalArgumentException("Input exceeds 512 embedding tokens");
   Map<String,OnnxTensor> inputs=new HashMap<>();
   try{
@@ -55,7 +56,7 @@ final class Embedder implements AutoCloseable {
     long[] data=switch(n){case "input_ids"->ids;case "attention_mask"->mask;case "token_type_ids"->new long[ids.length];default->throw new IllegalStateException("Unexpected model input");};
     inputs.put(n,OnnxTensor.createTensor(env,new long[][]{data}));
    }
-   try(OrtSession.Result r=session.run(inputs)){
+   try(var inference=PerfLog.span("onnx.inference");OrtSession.Result r=session.run(inputs)){inference.count(ids.length);
     Object v=r.get(0).getValue();
     if(!(v instanceof float[][][] hidden)||hidden[0].length!=ids.length||hidden[0][0].length!=DIM)throw new IllegalStateException("Unexpected model output");
     float[] out=new float[DIM];int count=0;
@@ -65,6 +66,6 @@ final class Embedder implements AutoCloseable {
     float scale=(float)Math.sqrt(norm);for(int j=0;j<DIM;j++)out[j]/=scale;return out;
    }
   }finally{for(OnnxTensor t:inputs.values())t.close();}
- }
+ }}}
  public void close()throws Exception{session.close();tokenizer.close();}
 }

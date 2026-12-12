@@ -42,3 +42,6 @@ Also fixed: Knowledge.close() interrupted Lucene I/O (`ClosedChannelException`/`
 Embedded Lucene chosen over separate Qdrant; ONNX CPU over Python/GPU requirement. Optional cloud Vector Store backend deferred: local first, no API keys. No browser extension. Current code does not implement native Agent Skills auto-discovery for every host; MCP clients may discover and retrieve instructions with tools. No binary upload over MCP, no arbitrary remote execution, no cross-account library sharing, no sharding yet, no installer bundled with JDK, no automatic Windows startup by default. Maintain security boundaries and don't equate unit tests with full product validation.
 
 For parallel work: choose task ID/module, document the current commit and acceptance criteria, use separate worktree if editing overlaps, merge without overwriting concurrent changes. Update this file with tested results and remaining blockers. Do not change deployment credentials or source knowledge as a side effect.
+
+## Diagnostics follow-up
+Bounded asynchronous performance telemetry added; verify unit tests and live traces. Next: automated p50/p95/p99 report, concurrent stress tests with 3/10/50/100 agents and background indexing, measure diagnostics overhead, then decide whether to change locking/model scheduling. Trace only detected races/conflicts; no guarantee of race freedom.

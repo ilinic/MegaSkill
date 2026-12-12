@@ -20,7 +20,7 @@ export class AgentRoom extends DurableObject<Env>{
    }
    if(path==="/revoke"){for(const ws of this.ctx.getWebSockets())if(!row||!(this.ctx.getTags(ws).includes(row.id))){this.fail(ws);try{ws.close(1000,"Revoked");}catch{}}return json({ok:true});}
    if(path!=="/dispatch")return new Response(null,{status:404});
-   const body=await readJson(req) as {name:string,arguments:Record<string,unknown>};
+   const body=await readJson(req) as {name:string,arguments:Record<string,unknown>,client?:string};
    if(!names.has(body.name)||!body.arguments||typeof body.arguments!=="object")throw new PublicError("INVALID_TOOL","Unknown tool or arguments.");
    const sockets=row?this.ctx.getWebSockets(row.id).filter(ws=>ws.readyState===1):[];
    if(sockets.length!==1)throw new PublicError("AGENT_OFFLINE","Start the paired MegaSkill agent. No request dispatched.",503);
@@ -29,7 +29,7 @@ export class AgentRoom extends DurableObject<Env>{
    const result=await new Promise<unknown>((resolve,reject)=>{
     const timer=setTimeout(()=>{this.pending.delete(id);reject(new PublicError("OUTCOME_UNKNOWN","Agent did not reply. Do not blindly retry writes.",504));},25000);
     this.pending.set(id,{socket,resolve,reject,timer});
-    try{socket.send(JSON.stringify({type:"request",id,name:body.name,arguments:body.arguments}));}catch{clearTimeout(timer);this.pending.delete(id);reject(new PublicError("OUTCOME_UNKNOWN","Dispatch failed.",504));}
+    try{socket.send(JSON.stringify({type:"request",id,name:body.name,arguments:body.arguments,client:typeof body.client==="string"&&/^[a-f0-9]{16}$/.test(body.client)?body.client:"",gateway_pending:this.pending.size}));}catch{clearTimeout(timer);this.pending.delete(id);reject(new PublicError("OUTCOME_UNKNOWN","Dispatch failed.",504));}
    });
    return json(result);
   }catch(e){return errorResponse(e);}
