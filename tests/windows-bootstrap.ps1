@@ -33,10 +33,33 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'updated.marker') -Value 'ok'
     Add-Content -LiteralPath (Join-Path $checkout 'setup.ps1') -Value '# local edits'
     $child = Join-Path $checkout 'setup.ps1'
     # Dirty tracked source must abort before pulling or overwriting it.
-    $dirtyOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child 2>&1 | Out-String
-    if ($LASTEXITCODE -eq 0 -or $dirtyOutput -notmatch 'Tracked local changes detected') { throw "Dirty guard failed: $dirtyOutput" }
+    $stdout = Join-Path $temp 'stdout.txt'
+    $stderr = Join-Path $temp 'stderr.txt'
+    $stdin = Join-Path $temp 'stdin.txt'
+    Set-Content -LiteralPath $stdin -Value 'Q'
+    function InvokeBootstrap {
+        $p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $child + '"')) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -RedirectStandardInput $stdin -PassThru
+        try {
+            if (-not $p.WaitForExit(15000)) { $p.Kill(); throw 'Fixture bootstrap timed out' }
+            return $p.ExitCode
+        } finally { $p.Dispose() }
+    }
+    $code = InvokeBootstrap
+    $dirtyOutput = (Get-Content $stdout -Raw) + (Get-Content $stderr -Raw)
+    if ($code -eq 0 -or $dirtyOutput -notmatch 'Tracked local changes detected') { throw "Dirty guard failed: $dirtyOutput" }
     if ((Get-Content $child -Raw) -notmatch '# local edits') { throw 'Local edits lost' }
     RunGit @('-C',$checkout,'restore','setup.ps1')
+    # A second process holding the same byte lock must block updates. Q cancels
+    # instead of killing the holder or pulling new code.
+    $held = [IO.File]::Open((Join-Path $env:MEGASKILL_HOME 'agent.lock'),'OpenOrCreate','ReadWrite','ReadWrite')
+    try {
+        $held.Lock(0,1)
+        $code = InvokeBootstrap
+        $busyOutput = (Get-Content $stdout -Raw) + (Get-Content $stderr -Raw)
+        if ($code -ne 0 -or $busyOutput -notmatch 'Close MegaSkill using Exit') { throw "Busy guard failed: $busyOutput" }
+        if (Test-Path (Join-Path $checkout 'updated.marker')) { throw 'Update ran while the agent lock was held' }
+        if ((Get-Content $child -Raw) -notmatch 'Enter-AgentLock') { throw 'Source was pulled while the agent lock was held' }
+    } finally { $held.Dispose() }
     # Clean checkout must pull and invoke the newly downloaded bootstrap.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $checkout 'updated.marker'))) { throw 'Update/reload failed' }
