@@ -31,6 +31,9 @@ final class DesktopTray implements AutoCloseable {
  private JFrame window;
  private JLabel modelValue,indexValue,accountValue,message;
  private JPasswordField credential;
+ private JTextArea sourcePaths;
+ private JCheckBox localModel;
+ private JButton saveSources;
  private volatile Knowledge knowledge;
  private volatile Relay relay;
  private volatile boolean closed;
@@ -124,6 +127,7 @@ final class DesktopTray implements AutoCloseable {
  void ready(Knowledge k){
   EventQueue.invokeLater(()->{
    if(closed)return;knowledge=k;
+   if(sourcePaths!=null)loadSources();
    if(!offline&&Files.isRegularFile(home.resolve("pair.json")))connect();
    refresh();
   });
@@ -171,9 +175,23 @@ final class DesktopTray implements AutoCloseable {
   buttons.add(button("Open log",()->openPath(home.resolve("agent.log"))));
   buttons.add(button("Diagnostics",()->openPath(home.resolve("diagnostics"))));
   c.gridy=row++;c.insets=new Insets(10,0,0,0);p.add(buttons,c);
+  c.gridy=row++;p.add(new JSeparator(),c);
+  c.gridy=row++;p.add(new JLabel("Folders to index (one absolute path per line; local read-only access)"),c);
+  sourcePaths=new JTextArea(5,42);sourcePaths.setLineWrap(false);c.gridy=row++;p.add(new JScrollPane(sourcePaths),c);
+  localModel=new JCheckBox("Use local language model");c.gridy=row++;p.add(localModel,c);
+  saveSources=new JButton("Save");saveSources.addActionListener(e->saveSources());c.gridy=row++;p.add(saveSources,c);
+  loadSources();
   if(offline){credential.setEnabled(false);connect.setEnabled(false);}
   window.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent e){credential.setText("");message.setText(" ");}});
   window.setContentPane(p);window.pack();window.setMinimumSize(window.getSize());window.setLocationRelativeTo(null);
+ }
+ private void loadSources(){
+  Knowledge k=knowledge;boolean ready=k!=null;sourcePaths.setEnabled(ready);localModel.setEnabled(ready);saveSources.setEnabled(ready);
+  if(ready){var cfg=k.folders.get();sourcePaths.setText(cfg.paths());localModel.setSelected(cfg.localModel());}
+ }
+ private void saveSources(){
+  Knowledge k=knowledge;if(k==null)return;String paths=sourcePaths.getText();boolean model=localModel.isSelected();saveSources.setEnabled(false);
+  new SwingWorker<Void,Void>(){protected Void doInBackground()throws Exception{k.saveSettings(paths,model);return null;}protected void done(){saveSources.setEnabled(true);try{get();loadSources();showMessage("Settings saved.",false);}catch(Exception e){showMessage("Could not save settings: "+(e.getCause()==null?e.getMessage():e.getCause().getMessage()),true);}}}.execute();
  }
  private static int field(JPanel p,GridBagConstraints c,int row,String name,JComponent value){
   c.gridy=row;c.gridwidth=1;c.gridx=0;c.weightx=0;JLabel l=new JLabel(name);l.setForeground(Color.GRAY);p.add(l,c);
@@ -213,6 +231,7 @@ final class DesktopTray implements AutoCloseable {
   }
   if(window==null)return;
   modelValue.setText(knowledge==null?Embedder.progress():"Ready (multilingual-e5-small, on this computer)");
+  if(knowledge!=null&&localModel!=null)localModel.setToolTipText(knowledge.analysis.status());
   indexValue.setText(knowledge==null?"Waiting for the model":s.path("indexed_files").asInt()+" files, "+(s.path("indexing").asBoolean()?"indexing...":"up to date, watching for changes")+(errors>0?" | "+errors+" error(s): "+s.path("last_error").asText():""));
   accountValue.setText(switch(conn){
    case "Local only"->"Local only (started with --offline)";

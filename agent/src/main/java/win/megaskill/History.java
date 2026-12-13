@@ -58,6 +58,9 @@ final class History implements AutoCloseable {
                   previous TEXT NOT NULL, version TEXT NOT NULL UNIQUE)
                 """);
             st.execute("CREATE INDEX IF NOT EXISTS idea_time ON knowledge_events(skill,idea,id DESC)");
+            st.execute("CREATE TABLE IF NOT EXISTS analysis_done(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
+            st.execute("CREATE TABLE IF NOT EXISTS analysis_candidates(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), idea TEXT NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
+            st.execute("CREATE TABLE IF NOT EXISTS analysis_retry(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
         } catch(Exception e) { writer.close(); throw e; }
     }
 
@@ -347,6 +350,77 @@ final class History implements AutoCloseable {
         return Map.of("skill",skill,"items",items.subList(0,Math.min(items.size(),limit)),
             "next_offset",items.size()>limit?offset+limit:-1);
     }
+    record AnalysisJob(int revision,long chunk,String skill,String path,String body) {}
+    AnalysisJob nextAnalysis(List<String> activeFolders)throws Exception {
+        // The revision log is the durable queue, even when the model is disabled.
+        String allowed="d.skill NOT LIKE 'folder-%'";
+        if(!activeFolders.isEmpty())allowed+=" OR d.skill IN ("+String.join(",",Collections.nCopies(activeFolders.size(),"?"))+")";
+        try(var c=open();var p=sql(c,"""
+            SELECT v.id,vc.chunk,d.skill,d.path,c.body
+            FROM versions v JOIN documents d ON d.id=v.document
+            JOIN version_chunks vc ON vc.revision=v.id AND vc.original=0
+            JOIN chunks c ON c.id=vc.chunk
+            WHERE v.deleted=0 AND ("""+allowed+"""
+            ) AND NOT EXISTS(SELECT 1 FROM analysis_done a WHERE a.revision=v.id AND a.chunk=vc.chunk)
+              AND NOT EXISTS(SELECT 1 FROM analysis_retry a WHERE a.revision=v.id AND a.chunk=vc.chunk AND a.retry_at>CAST(strftime('%s','now') AS INTEGER)*1000)
+              AND NOT EXISTS(SELECT 1 FROM version_chunks old WHERE old.original=0 AND old.chunk=vc.chunk
+                AND old.revision=(SELECT max(id) FROM versions WHERE document=v.document AND id<v.id))
+            ORDER BY v.id,vc.pos LIMIT 1
+            """,activeFolders.toArray());var rows=p.executeQuery()){
+            return rows.next()?new AnalysisJob(rows.getInt(1),rows.getLong(2),rows.getString(3),rows.getString(4),rows.getString(5)):null;
+        }
+    }
+    private List<String> similarCandidates(AnalysisJob job)throws SQLException {
+        float[] current;
+        try(var p=sql(writer,"SELECT vector FROM embeddings WHERE chunk=? AND model=?",job.chunk,MODEL);var r=p.executeQuery()){
+            if(!r.next())return List.of();
+            current=decode(r.getBytes(1));
+        }
+        Map<String,Double> scores=new HashMap<>();
+        // Bounded historical comparison, not an exhaustive search or evidence of equivalence.
+        try(var p=sql(writer,"""
+            SELECT a.idea,e.vector FROM analysis_candidates a JOIN versions v ON v.id=a.revision
+            JOIN documents d ON d.id=v.document JOIN embeddings e ON e.chunk=a.chunk AND e.model=?
+            WHERE d.skill=? AND a.chunk<>? ORDER BY a.revision DESC LIMIT 500
+            """,MODEL,job.skill,job.chunk);var r=p.executeQuery()){
+            while(r.next()){
+                float[] other=decode(r.getBytes(2));double dot=0;
+                for(int i=0;i<current.length;i++)dot+=(double)current[i]*other[i];
+                if(dot>=0.86)scores.merge(r.getString(1),dot,Math::max);
+            }
+        }
+        return scores.entrySet().stream().sorted(Map.Entry.<String,Double>comparingByValue().reversed())
+            .limit(3).map(Map.Entry::getKey).toList();
+    }
+    synchronized void finishAnalysis(AnalysisJob job,String candidate)throws Exception{
+        if(candidate!=null && !candidate.isBlank()){
+            // Stable candidate ID makes retries harmless. Never infer verification from a model response.
+            String idea="auto-"+Filesafe.sha(job.path+"\n"+job.body).substring(0,32);
+            boolean exists;
+            try(var p=sql(writer,"SELECT 1 FROM knowledge_events WHERE skill=? AND idea=? LIMIT 1",job.skill,idea);var r=p.executeQuery()){
+                exists=r.next();
+            }
+            if(!exists){
+                List<String> related=similarCandidates(job);
+                String note="Local model candidate; requires review. "+candidate;
+                if(!related.isEmpty())note+=" Possible related candidate IDs (embedding similarity, not confirmed): "+String.join(", ",related);
+                var a=Main.JSON.createObjectNode().put("idea",idea).put("status","hypothesis")
+                    .put("note",note).put("author","local-model").put("path",job.path).put("revision",job.revision)
+                    .put("expected_version","new");
+                addEvent(job.skill,a);
+            }
+            update(writer,"INSERT OR IGNORE INTO analysis_candidates(revision,chunk,idea) VALUES(?,?,?)",job.revision,job.chunk,idea);
+        }
+        update(writer,"INSERT OR IGNORE INTO analysis_done(revision,chunk) VALUES(?,?)",job.revision,job.chunk);
+        update(writer,"DELETE FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);
+    }
+    synchronized void deferAnalysis(AnalysisJob job)throws SQLException{
+        long attempts=0;
+        try(var p=sql(writer,"SELECT attempts FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);var r=p.executeQuery()){if(r.next())attempts=r.getLong(1);}
+        long delay=Math.min(86_400_000L,60_000L*(1L<<Math.min(attempts,10)));
+        update(writer,"INSERT OR REPLACE INTO analysis_retry(revision,chunk,attempts,retry_at) VALUES(?,?,?,?)",job.revision,job.chunk,attempts+1,System.currentTimeMillis()+delay);
+    }
+
     static byte[] encode(float[] vector) {
         ByteBuffer b=ByteBuffer.allocate(vector.length*Float.BYTES);
         b.asFloatBuffer().put(vector);

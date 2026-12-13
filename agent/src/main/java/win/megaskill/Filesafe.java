@@ -32,7 +32,14 @@ final class Filesafe {
   try{Files.writeString(tmp,text);
    if(create){ // Atomic create without replacement: use hard link if available.
     try{Files.createLink(p,tmp);}catch(UnsupportedOperationException e){Files.move(tmp,p);}
-   }else{version(p,expected);Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
+   }else{
+    // Windows readers/antivirus can temporarily deny an atomic replace. Never fall back to a non-atomic write.
+    for(int attempt=0;;attempt++){
+     version(p,expected);
+     try{Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);break;}
+     catch(AccessDeniedException e){if(attempt>=6)throw e;Thread.sleep(25L*(attempt+1));}
+    }
+   }
   }finally{Files.deleteIfExists(tmp);}
  }
 }

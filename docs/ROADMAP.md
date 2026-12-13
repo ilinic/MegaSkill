@@ -51,3 +51,7 @@ For parallel work: choose task ID/module, document the current commit and accept
 Bounded asynchronous performance telemetry added; verify unit tests and live traces. Next: automated p50/p95/p99 report, concurrent stress tests with 3/10/50/100 agents and background indexing, measure diagnostics overhead, then decide whether to change locking/model scheduling. Trace only detected races/conflicts; no guarantee of race freedom.
 
 Windows workflow simplified to one BAT entry point: setup.bat (safe update/build/start), setup.bat report (read-only diagnostics). The former build/start/test/deploy/report BAT wrappers have been removed. Verify interactive update on the owner's Windows checkout; no forced termination or source reset.
+
+## Connected sources / local analysis update (13 December 2026)
+
+Implemented local read-only folder sources, path settings, optional Windows CPU model provisioning, durable changed-fragment analysis and candidate idea events. See [CONNECTED-SOURCES.md](CONNECTED-SOURCES.md). Full model inference quality and production first-run download remain to be verified; no automatic confirmation or merging of hypotheses. Existing gateway deployment and local setup flow are unchanged.

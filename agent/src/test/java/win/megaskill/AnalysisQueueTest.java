@@ -1,0 +1,42 @@
+package win.megaskill;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
+class AnalysisQueueTest {
+ @TempDir Path temp;
+ static void cacheVector(History h,History.AnalysisJob job)throws Exception{
+  float[] v=new float[Embedder.DIM];v[0]=1;
+  try(var c=h.open();var p=History.sql(c,"INSERT OR REPLACE INTO embeddings(chunk,model,vector) VALUES(?,?,?)",job.chunk(),History.MODEL,History.encode(v))){p.executeUpdate();}
+ }
+ @Test void persistsAndDoesNotRepeatUnchangedChunksOrInventVerification()throws Exception{
+  Path lib=Files.createDirectories(temp.resolve("lib")),home=Files.createDirectories(temp.resolve("home"));
+  Path file=Files.writeString(lib.resolve("doc.md"),"Hypothesis one.\n\nSecond paragraph.");
+  try(var h=new History(home,lib,String::length)){
+   String body=Files.readString(file);
+   var first=h.record("lab","doc.md",Filesafe.sha(body),body,Files.readAttributes(file,BasicFileAttributes.class),"scan","filesystem",null,true);
+   var job=h.nextAnalysis(java.util.List.of());
+   assertEquals(first.id(),job.revision());
+   cacheVector(h,job);
+   h.finishAnalysis(job,"Hypothesis one.");
+   h.finishAnalysis(job,"Hypothesis one."); // retry idempotency
+   h.finishAnalysis(h.nextAnalysis(java.util.List.of()),null);
+   assertNull(h.nextAnalysis(java.util.List.of()));
+   String newer="Hypothesis two.\n\nSecond paragraph.";
+   h.record("lab","doc.md",Filesafe.sha(newer),newer,Files.readAttributes(file,BasicFileAttributes.class),"scan","filesystem",null,true);
+  }
+  try(var h=new History(home,lib,String::length)){
+   var next=h.nextAnalysis(java.util.List.of());assertNotNull(next);
+   assertTrue(next.body().contains("Hypothesis two."));
+   cacheVector(h,next);
+   h.finishAnalysis(next,"Hypothesis two.");
+   assertNull(h.nextAnalysis(java.util.List.of()));
+   var events=Main.JSON.valueToTree(h.events("lab",Main.JSON.createObjectNode()));
+   assertEquals(2,events.path("items").size());
+   assertEquals("hypothesis",events.at("/items/0/status").asText());
+   assertEquals("local-model",events.at("/items/0/author").asText());
+   assertTrue(events.at("/items/0/note").asText().contains("Possible related candidate IDs"));
+  }
+ }
+}

@@ -1,0 +1,27 @@
+package win.megaskill;
+import java.nio.file.*;
+import java.util.zip.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
+class LocalModelTest {
+ @TempDir Path temp;
+ @Test void choosesModelAndParsesOnlyCandidate(){
+  assertEquals(LocalModel.SMALL,LocalModel.choose(8*LocalModel.GB));
+  assertEquals(LocalModel.LARGE,LocalModel.choose(32*LocalModel.GB));
+  assertNull(LocalModel.parse("NONE\n"));
+  assertEquals("New mechanism",LocalModel.parse("CANDIDATE: New mechanism\n"));
+  assertThrows(IllegalArgumentException.class,()->LocalModel.parse("arbitrary output"));
+  assertFalse(LocalModel.prompt("<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
+  assertTrue(AnalysisWorker.interesting("A proposed experiment should evaluate the hypothesis."));
+  assertFalse(AnalysisWorker.interesting("A completely ordinary paragraph about the weather."));
+ }
+ @Test void rejectsZipTraversal()throws Exception{
+  Path zip=temp.resolve("bad.zip");
+  try(var out=new ZipOutputStream(Files.newOutputStream(zip))){
+   out.putNextEntry(new ZipEntry("../escape.exe"));out.write(1);out.closeEntry();
+  }
+  assertThrows(java.io.IOException.class,()->LocalModel.unpack(zip,temp.resolve("runtime")));
+  assertFalse(Files.exists(temp.resolve("escape.exe")));
+ }
+}

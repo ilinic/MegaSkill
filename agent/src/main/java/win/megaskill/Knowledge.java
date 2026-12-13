@@ -22,6 +22,8 @@ final class Knowledge implements AutoCloseable {
  private static final Set<String> TEXT=Set.of("md","txt","json","csv","yaml","yml","xml","html","htm","rst","log","java","py","js","ts","c","cpp","h","sql");
  private static final Set<String> BINARY=Set.of("pdf","docx","doc","pptx","xlsx","odt","rtf","epub");
  final History history;
+ final FolderSettings folders;
+ final AnalysisWorker analysis;
  final Path root;final Embedder embeddings;
  final StandardAnalyzer analyzer=new StandardAnalyzer();
  // Query-side only: drop English/Russian function words so BM25 does not reward "the", "of", "как".
@@ -49,14 +51,16 @@ final class Knowledge implements AutoCloseable {
  private volatile int errors;
  private volatile String lastError="";
  Knowledge(Path root,Path home)throws Exception{
-  Files.createDirectories(root);this.root=root.toRealPath();
+  Files.createDirectories(root);Files.createDirectories(home);this.root=root.toRealPath();
+  folders=new FolderSettings(home,this.root);
   embeddings=new Embedder(home);
   history=new History(home,this.root,embeddings::tokens);
   Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v2"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
+  analysis=new AnalysisWorker(history,folders,home);
   boolean watching=startWatcher();
-  worker.scheduleWithFixedDelay(this::scanSafely,0,watching?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS,TimeUnit.MILLISECONDS);
+  worker.scheduleWithFixedDelay(()->{if(!watching||!folders.get().sources().isEmpty()||System.currentTimeMillis()-lastScan>=FALLBACK_SCAN_MS)scanSafely();},0,UNWATCHED_SCAN_MS,TimeUnit.MILLISECONDS);
  }
  boolean watching(){return watcher!=null;}
  private static final WatchEvent.Kind<?>[] KINDS={StandardWatchEventKinds.ENTRY_CREATE,StandardWatchEventKinds.ENTRY_DELETE,StandardWatchEventKinds.ENTRY_MODIFY};
@@ -95,10 +99,12 @@ final class Knowledge implements AutoCloseable {
  }
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
  private boolean accepted(Path p){return TEXT.contains(ext(p))||BINARY.contains(ext(p));}
- private String relative(Path p){return root.relativize(p).toString().replace(File.separatorChar,'/');}
- private Path skillRoot(String s)throws IOException{return Filesafe.resolve(root,Filesafe.skill(s));}
- private Path doc(String s,String p)throws IOException{return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
- private boolean visible(Path p){try{return Filesafe.resolve(root,relative(p)).equals(p)&&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS);}catch(Exception e){return false;}}
+ private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())).findFirst().orElse(null);}
+ private String relative(Path p){var s=external(p);return s==null?root.relativize(p).toString().replace(File.separatorChar,'/'):s.id()+"/"+s.path().relativize(p).toString().replace(File.separatorChar,'/');}
+ void saveSettings(String paths,boolean model)throws Exception{synchronized(mutations){folders.save(paths,model);}analysis.settingsChanged();requestScan(true);}
+ private Path skillRoot(String s)throws IOException{var x=folders.get().get(s);if(x!=null)return x.path();if(s.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("FOLDER_NOT_CONNECTED");return Filesafe.resolve(root,Filesafe.skill(s));}
+ private Path doc(String s,String p)throws IOException{var x=folders.get().get(s);if(x!=null){Path f=Filesafe.resolve(x.path(),p);if(!FolderSettings.allowed(x.path().relativize(f)))throw new IllegalArgumentException("Excluded path");return f;}return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
+ private boolean visible(Path p){try{var x=external(p);if(x!=null)return FolderSettings.safeFile(x,p)&&accepted(p);return p.startsWith(root)&&Filesafe.resolve(root,relative(p)).equals(p)&&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS);}catch(Exception e){return false;}}
  private String extract(Path p)throws Exception{
   if(Files.size(p)>128L*1024*1024)throw new IllegalArgumentException("Individual document exceeds 128 MiB safety limit; split it");
   if(TEXT.contains(ext(p))&& !Set.of("html","htm").contains(ext(p))){
@@ -123,15 +129,16 @@ final class Knowledge implements AutoCloseable {
   try(var trace=PerfLog.background(full?"index.full":"index.fast","");var span=PerfLog.span("index.scan")){scan(full);if(!closing){lastScan=System.currentTimeMillis();if(full)lastFullScan=started;}span.count(errors);}catch(CancellationException e){/* shutting down */}catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName());}
   finally{scanning=false;}
  }
- private void error(String msg){errors++;lastError=msg;System.err.println(msg);}
+ private void error(String msg){errors++;lastError=msg.startsWith("Index error: folder-")?"Connected folder indexing error":msg;System.err.println(lastError);}
  private void scan(boolean full)throws Exception{
   int pending=0;
-  try(var paths=Files.walk(root)){
+  List<FolderSettings.Source> sources=folders.get().sources();
+  for(int sourceIndex=-1;sourceIndex<sources.size();sourceIndex++)try(var paths=sourceIndex<0?Files.walk(root):FolderSettings.files(sources.get(sourceIndex)).stream()){
    var it=paths.iterator();while(it.hasNext()){
     if(closing)throw new CancellationException();
-    Path p=it.next();if(root.relativize(p).getNameCount()<2||!accepted(p)||!visible(p))continue;
+    Path p=it.next();if((sourceIndex<0&&root.relativize(p).getNameCount()<2)||!accepted(p)||!visible(p))continue;
     String id=relative(p),s=id.substring(0,id.indexOf('/'));
-    try{Filesafe.skill(s);if(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS))continue;}catch(Exception e){continue;}
+    try{Filesafe.skill(s);if(sourceIndex<0&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))continue;if(sourceIndex>=0&&!s.equals(sources.get(sourceIndex).id()))continue;}catch(Exception e){continue;}
     long size,mtime;Document st;
     try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);}
     catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")");continue;}
@@ -151,8 +158,8 @@ final class Knowledge implements AutoCloseable {
    ScoreDoc after=null;Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.SHOULD).add(new TermQuery(new Term("kind","stat")),BooleanClause.Occur.SHOULD).build();
    while(true){TopDocs hits=searcher.searchAfter(after,q,256);if(hits.scoreDocs.length==0)break;
     for(ScoreDoc sd:hits.scoreDocs){Document d=searcher.storedFields().document(sd.doc);String id=d.get("source");
-     {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){Path p;try{p=Filesafe.resolve(root,id);}catch(Exception e){p=null;}
-      if(p==null||!visible(p)||!Files.isRegularFile(skillRoot(d.get("skill")).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS))writer.deleteDocuments(new Term("source",id));}}}
+     {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){String skill=d.get("skill");Path p;try{p=doc(skill,inSkill(id,skill));}catch(Exception e){p=null;}
+      if(p==null||!visible(p)||(!skill.startsWith(FolderSettings.PREFIX)&&!Files.isRegularFile(skillRoot(skill).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))writer.deleteDocuments(new Term("source",id));}}}
     }after=hits.scoreDocs[hits.scoreDocs.length-1];
    }
   }finally{manager.release(searcher);}
@@ -288,7 +295,7 @@ final class Knowledge implements AutoCloseable {
    for(var row:page){
     after=row.id();
     Path file;
-    try{file=doc(row.skill(),row.path());}catch(IllegalArgumentException invalid){continue;}
+    try{if(row.skill().startsWith(FolderSettings.PREFIX)){var source=folders.get().get(row.skill());if(source==null||!Files.isDirectory(source.path()))continue;}file=doc(row.skill(),row.path());}catch(IllegalArgumentException invalid){continue;}
     if(!Files.notExists(file,LinkOption.NOFOLLOW_LINKS))continue;
     long wait=PerfLog.now();
     synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
@@ -311,24 +318,29 @@ final class Knowledge implements AutoCloseable {
   if(to==from&&from<text.length())to=Math.min(from+2,text.length());
   return Map.of("skill",skill,"path",inSkill(relative(p),skill),"version",hash,"text",text.substring(from,to),"next_offset",to<text.length()?to:-1,"total_chars",text.length());
  }
- Object call(String name,JsonNode a,boolean writable)throws Exception{
+ Object call(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,false);}
+ Object callRemote(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,true);}
+ private Object call(String name,JsonNode a,boolean writable,boolean remote)throws Exception{
   Main.validate(name,a);
+  if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
-     try{String s=Filesafe.skill(p.getFileName().toString());Path f=doc(s,"SKILL.md");if(visible(f)){
+     try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
       String snippet;try(Reader r=Files.newBufferedReader(f)){char[] buf=new char[600];int n=r.read(buf);snippet=n<0?"":new String(buf,0,n);}
       items.add(Map.of("skill",s,"preview",snippet));}}catch(IllegalArgumentException ignored){}
-    }}return page(items,num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",50,1,100));
+    }}if(!remote)for(var source:folders.get().sources())items.add(Map.of("skill",source.id(),"preview","Read-only folder: "+source.path().getFileName()));return page(items,num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",50,1,100));
    }
   }
   String s=Filesafe.skill(arg(a,"skill"));Path sr=skillRoot(s);
+  boolean external=s.startsWith(FolderSettings.PREFIX);
+  if(external&&Set.of("create_skill","write_document","delete_document","restore_version","record_knowledge_event").contains(name))throw new IllegalArgumentException("READ_ONLY_FOLDER");
   if(name.equals("create_skill")){
    if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
    {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){Path p=doc(s,"SKILL.md");return save(s,p,arg(a,"text"),true,null,"create",a.path("author").asText("mcp"),null);}}}
   }
-  if(!visible(doc(s,"SKILL.md")) || !sr.toRealPath().getFileName().toString().equals(s))
+  if(!external&&(!visible(doc(s,"SKILL.md")) || !sr.toRealPath().getFileName().toString().equals(s)))
    throw new IllegalArgumentException("SKILL_NOT_FOUND");
   if(a.has("path")){
    Path input=doc(s,arg(a,"path"));
@@ -336,9 +348,9 @@ final class Knowledge implements AutoCloseable {
     throw new IllegalArgumentException("Use the exact skill and document name returned by list_documents");
   }
   return switch(name){
-   case "get_skill"->read(s,doc(s,"SKILL.md"),0,24000);
+   case "get_skill"->{if(!external)yield read(s,doc(s,"SKILL.md"),0,24000);String description="Read-only connected folder. Use list_documents and search_knowledge.";yield Map.of("skill",s,"path","SKILL.md","text",description,"version",Filesafe.sha(description),"total_chars",description.length(),"next_offset",-1);}
    case "list_documents"->{
-    List<String> items;try(var paths=Files.walk(sr)){items=paths.filter(this::visible).map(p->relative(p).substring(s.length()+1)).sorted().toList();}
+    List<String> items;try(var paths=external?FolderSettings.files(folders.get().get(s)).stream():Files.walk(sr)){items=paths.filter(this::visible).map(p->relative(p).substring(s.length()+1)).sorted().toList();}
     yield page(items,num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",50,1,100));
    }
    case "read_document"->read(s,doc(s,arg(a,"path")),num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",16000,1,24000));
@@ -413,5 +425,5 @@ final class Knowledge implements AutoCloseable {
    }
   }finally{manager.release(s);}
  }
- public void close()throws Exception{closing=true;WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}history.close();manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
+ public void close()throws Exception{closing=true;analysis.close();WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}history.close();manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
 }
