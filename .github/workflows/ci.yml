@@ -51,4 +51,4 @@ jobs:
         shell: powershell
         run: ./tests/windows-bootstrap.ps1
       - name: Java and real embedding integration tests on Windows (no packaging)
-        run: mvn -B -f agent/pom.xml test -Dmegaskill.integration=true
+        run: mvn -B -f agent/pom.xml test '-Dmegaskill.integration=true'
