@@ -101,16 +101,36 @@ final class DesktopTray implements AutoCloseable {
  }
 
  /** x,y: screen point of the tray click. Opens above/left of it inside the work area (JPopupMenu alone may cover the taskbar). */
- private void showMenu(int x,int y){
+ static Point resolveClick(Point pointer,int eventX,int eventY,Rectangle bounds,double scaleX,double scaleY){
+  if(pointer!=null)return pointer;
+  // OpenJDK TrayIcon MouseEvent reports raw physical device pixels on HiDPI Windows, while AWT window bounds use logical coordinates.
+  if(!bounds.contains(eventX,eventY)&&(scaleX>1.0||scaleY>1.0)){
+   return new Point(bounds.x+(int)Math.round((eventX-bounds.x)/scaleX),bounds.y+(int)Math.round((eventY-bounds.y)/scaleY));
+  }
+  return new Point(eventX,eventY);
+ }
+ static Point menuLocation(int x,int y,Rectangle bounds,Insets insets,Dimension menuSize){
+  int left=bounds.x+insets.left,top=bounds.y+insets.top;
+  int right=bounds.x+bounds.width-insets.right,bottom=bounds.y+bounds.height-insets.bottom;
+  int px=Math.max(left,Math.min(x,right-menuSize.width));
+  int py=y-menuSize.height>=top?y-menuSize.height:y;
+  py=Math.max(top,Math.min(py,bottom-menuSize.height));
+  return new Point(px,py);
+ }
+ private void showMenu(int eventX,int eventY){
   if(closed)return;
-  GraphicsConfiguration gc=null;
-  for(GraphicsDevice d:GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices())if(d.getDefaultConfiguration().getBounds().contains(x,y)){gc=d.getDefaultConfiguration();break;}
+  PointerInfo pi=MouseInfo.getPointerInfo();
+  Point pointer=pi==null?null:pi.getLocation();
+  GraphicsConfiguration gc=pi!=null&&pi.getDevice()!=null?pi.getDevice().getDefaultConfiguration():null;
+  if(gc==null){
+   int lx=pointer!=null?pointer.x:eventX,ly=pointer!=null?pointer.y:eventY;
+   for(GraphicsDevice d:GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices())if(d.getDefaultConfiguration().getBounds().contains(lx,ly)){gc=d.getDefaultConfiguration();break;}
+  }
   if(gc==null)gc=invoker.getGraphicsConfiguration();
-  Rectangle r=gc.getBounds();Insets in=Toolkit.getDefaultToolkit().getScreenInsets(gc);Dimension m=menu.getPreferredSize();
-  int left=r.x+in.left,top=r.y+in.top,right=r.x+r.width-in.right,bottom=r.y+r.height-in.bottom;
-  int px=Math.max(left,Math.min(x,right-m.width));
-  int py=y-m.height>=top?y-m.height:y;py=Math.max(top,Math.min(py,bottom-m.height));
-  invoker.setLocation(px,py);invoker.setVisible(true);invoker.toFront();invoker.requestFocus();
+  Rectangle r=gc.getBounds();var tx=gc.getDefaultTransform();
+  Point click=resolveClick(pointer,eventX,eventY,r,tx.getScaleX(),tx.getScaleY());
+  Point pos=menuLocation(click.x,click.y,r,Toolkit.getDefaultToolkit().getScreenInsets(gc),menu.getPreferredSize());
+  invoker.setLocation(pos.x,pos.y);invoker.setVisible(true);invoker.toFront();invoker.requestFocus();
   menu.show(invoker,0,0);
  }
 
