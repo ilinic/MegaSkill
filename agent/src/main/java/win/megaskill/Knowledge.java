@@ -10,6 +10,8 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.BooleanSupplier;
 import java.io.*;
 import java.util.stream.*;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -34,7 +36,7 @@ final class Knowledge implements AutoCloseable {
  final Directory directory;final IndexWriter writer;final SearcherManager manager;
  final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"megaskill-index");t.setPriority(Thread.MIN_PRIORITY);return t;});
  final Object mutations=new Object();
- private final java.util.concurrent.atomic.AtomicBoolean queued=new java.util.concurrent.atomic.AtomicBoolean();
+ final IndexQueue indexQueue=new IndexQueue();
  private volatile boolean scanning;
  // Cooperative shutdown: interrupting Lucene I/O closes its channels and can leave the IndexWriter unusable.
  private volatile boolean closing;
@@ -42,21 +44,32 @@ final class Knowledge implements AutoCloseable {
  // Fast scans trust unchanged size+mtime; a full SHA-256 reconciliation runs at startup, hourly and on explicit request.
  static final long FULL_SCAN_MS=60*60*1000L;
  static final int COMMIT_EVERY=64;
+ static final long COMMIT_MAX_DELAY_MS=10_000L;
+ static final long LARGE_FILE_BYTES=512L*1024L;
  // Folder changes are picked up through the OS file watcher (debounced); a slow periodic scan remains as a safety net
  // because watchers can miss events (overflow, network drives, cloud-sync folders).
- static final long DEBOUNCE_MS=1500,FALLBACK_SCAN_MS=10*60*1000L,UNWATCHED_SCAN_MS=30_000L;
+ static final long DEBOUNCE_MS=400,FALLBACK_SCAN_MS=10*60*1000L,UNWATCHED_SCAN_MS=30_000L;
  private volatile WatchService watcher;
  private volatile boolean watchCoverage;
  private volatile long lastReconcile;
- private final Set<Path> changedFiles=ConcurrentHashMap.newKeySet();
- private final java.util.concurrent.atomic.AtomicBoolean reconcileNeeded=new java.util.concurrent.atomic.AtomicBoolean();
- private static final int MAX_CHANGED_FILES=8192;
- private final java.util.concurrent.atomic.AtomicBoolean watchQueued=new java.util.concurrent.atomic.AtomicBoolean();
+ private final ConcurrentHashMap<Path,Long> watchPending=new ConcurrentHashMap<>();
+ private final AtomicBoolean reconcileNeeded=new AtomicBoolean();
+ private final AtomicBoolean watchFlushScheduled=new AtomicBoolean();
+ private final AtomicBoolean pumpQueued=new AtomicBoolean();
+ private final AtomicBoolean scanRequested=new AtomicBoolean();
  private volatile long lastFullScan;
  private volatile boolean fullRequested;
  private volatile int errors;
  // Internal scan counter for diagnostics only; not part of the MCP response.
  int indexErrorCount(){return errors;}
+
+ private ScanCursor activeCursor;
+ private int pendingCommits;
+ private long lastCommitMs=System.currentTimeMillis();
+ private long lastQueueEventMs;
+
+ private enum ProcessResult{UNCHANGED,CHANGED,DELETED,PREEMPTED,FAILED}
+
  Knowledge(Path root,Path home)throws Exception{
   Files.createDirectories(root);Files.createDirectories(home);this.root=root.toRealPath();
   folders=new FolderSettings(home,this.root);
@@ -72,8 +85,10 @@ final class Knowledge implements AutoCloseable {
   catch(Exception e){System.err.println("Historical index unavailable ("+e.getClass().getSimpleName()+"); exact history search remains available");}
   temporal=historical;
   startWatcher();
-  worker.scheduleWithFixedDelay(()->{if(System.currentTimeMillis()-lastReconcile>=(watchCoverage?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS))scanSafely();},0,UNWATCHED_SCAN_MS,TimeUnit.MILLISECONDS);
+  scanRequested.set(true);
+  worker.scheduleWithFixedDelay(this::periodicCheck,0,1000,TimeUnit.MILLISECONDS);
  }
+
  boolean watching(){return watcher!=null&&watchCoverage;}
  private static final WatchEvent.Kind<?>[] KINDS={StandardWatchEventKinds.ENTRY_CREATE,StandardWatchEventKinds.ENTRY_DELETE,StandardWatchEventKinds.ENTRY_MODIFY};
  private synchronized void startWatcher(){
@@ -139,54 +154,285 @@ final class Knowledge implements AutoCloseable {
   }catch(InterruptedException|ClosedWatchServiceException e){/* shutting down or replacing the watcher */}
   catch(Exception e){if(watcher==ws){watchCoverage=false;queueReconcile();}}
  }
- private void queueReconcile(){reconcileNeeded.set(true);scanSoon();}
+ private void queueReconcile(){
+  reconcileNeeded.set(true);
+  scheduleWatchFlush();
+ }
  private void queueChanged(Path p){
   if(closing)return;
-  if(changedFiles.size()>=MAX_CHANGED_FILES){reconcileNeeded.set(true);}
-  else changedFiles.add(p);
-  scanSoon();
+  if(watchPending.size()>=IndexQueue.MAX_TOTAL)reconcileNeeded.set(true);
+  else watchPending.put(p.normalize(),System.nanoTime()+DEBOUNCE_MS*1_000_000L);
+  scheduleWatchFlush();
  }
- /** One bounded dirty-file batch, not a complete filesystem walk, for ordinary edits. */
- private void scanSoon(){
-  if(closing||!watchQueued.compareAndSet(false,true))return;
-  try{worker.schedule(()->{
-   try{
-    if(reconcileNeeded.getAndSet(false)){
-     for(Path p:changedFiles)changedFiles.remove(p);scanSafely();
-    }else{
-     List<Path> batch=new ArrayList<>();
-     for(Path p:changedFiles){if(changedFiles.remove(p))batch.add(p);if(batch.size()>=MAX_CHANGED_FILES)break;}
-     scanChanged(batch);
+ private void scheduleWatchFlush(){
+  if(closing||!watchFlushScheduled.compareAndSet(false,true))return;
+  try{
+   worker.schedule(()->{
+    watchFlushScheduled.set(false);
+    flushWatchPending(true);
+    runPump();
+   },DEBOUNCE_MS,TimeUnit.MILLISECONDS);
+  }catch(RejectedExecutionException e){watchFlushScheduled.set(false);}
+ }
+ private void flushWatchPending(boolean flushAll){
+  if(reconcileNeeded.getAndSet(false))scanRequested.set(true);
+  long now=System.nanoTime();
+  for(var it=watchPending.entrySet().iterator();it.hasNext();){
+   var entry=it.next();
+   if(flushAll||now>=entry.getValue()){
+    it.remove();
+    indexQueue.enqueue(entry.getKey(),IndexQueue.Priority.WATCHER,false);
+   }
+  }
+ }
+ private void enqueueImmediate(Path p,IndexQueue.Priority priority,boolean fullHash){
+  if(closing||p==null)return;
+  watchPending.remove(p.normalize());
+  indexQueue.enqueue(p,priority,fullHash);
+  wakeWorker();
+ }
+ private void wakeWorker(){
+  if(closing||!pumpQueued.compareAndSet(false,true))return;
+  try{
+   worker.execute(()->{
+    pumpQueued.set(false);
+    runPump();
+   });
+  }catch(RejectedExecutionException e){pumpQueued.set(false);}
+ }
+ private void periodicCheck(){
+  if(closing)return;
+  long interval=watchCoverage?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS;
+  if(System.currentTimeMillis()-lastReconcile>=interval)scanRequested.set(true);
+  flushWatchPending(false);
+  runPump();
+ }
+
+ /** Iterative, bounded-memory directory traversal cursor that yields between files. */
+ private final class ScanCursor {
+  final boolean full;
+  final long startedAt=System.currentTimeMillis();
+  private final Deque<Path> stack=new ArrayDeque<>();
+  private final List<FolderSettings.Source> sources;
+  private int sourceIdx=-1;
+  private FolderSettings.Source currentSource;
+  private List<Path> currentEntries=List.of();
+  private int entryIdx;
+  private boolean done;
+
+  ScanCursor(boolean full){
+   this.full=full;
+   this.sources=folders.get().sources();
+   this.stack.push(root);
+  }
+
+  boolean isDone(){return done;}
+
+  int refill(int maxItems){
+   int added=0;
+   while(added<maxItems&&!done&&!closing){
+    if(entryIdx<currentEntries.size()){
+     Path p=currentEntries.get(entryIdx++);
+     enqueueDiscovered(p,currentSource);
+     added++;
+     continue;
     }
-   }finally{watchQueued.set(false);if(!changedFiles.isEmpty()||reconcileNeeded.get())scanSoon();}
-  },DEBOUNCE_MS,TimeUnit.MILLISECONDS);}catch(RejectedExecutionException e){watchQueued.set(false);}
- }
- private void scanChanged(List<Path> paths){
-  if(paths.isEmpty()||closing)return;
-  scanning=true;
-  int[] pending={0};
-  try(var trace=PerfLog.background("index.changed","");var span=PerfLog.span("index.changed")){
-   for(Path p:paths){
-    if(closing)break;
-    var src=external(p);
-    if(src==null&&!p.startsWith(root))continue;
-    if(Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)){scanFile(p,src,false,pending);continue;}
-    if(!Files.notExists(p,LinkOption.NOFOLLOW_LINKS))continue;
-    String id=relative(p);int slash=id.indexOf('/');if(slash<0)continue;
-    String skill=id.substring(0,slash),path=inSkill(id,skill);
-    synchronized(mutations){
-     if(!Files.notExists(p,LinkOption.NOFOLLOW_LINKS))continue;
-     history.delete(skill,path,"filesystem");
-     writer.deleteDocuments(new Term("source",id));
-     pending[0]++;
+    if(!stack.isEmpty()){
+     Path dir=stack.pop();
+     expandDir(dir,currentSource);
+     continue;
+    }
+    sourceIdx++;
+    if(sourceIdx<sources.size()){
+     currentSource=sources.get(sourceIdx);
+     try{
+      if(Files.isDirectory(currentSource.path())&&currentSource.path().toRealPath().equals(currentSource.path())){
+       stack.push(currentSource.path());
+      }
+     }catch(Exception ignored){}
+    }else{
+     done=true;
     }
    }
-   if(pending[0]>0)synchronized(mutations){commitIndex();refreshIndex();}
-   lastScan=System.currentTimeMillis();span.count(paths.size());
-  }catch(CancellationException e){/* closing */}
-  catch(Exception e){error("Incremental scan failed: "+e.getClass().getSimpleName(),e);queueReconcile();}
-  finally{scanning=false;}
+   return added;
+  }
+
+  private void expandDir(Path dir,FolderSettings.Source source){
+   List<Path> files=new ArrayList<>();
+   List<Path> dirs=new ArrayList<>();
+   try(DirectoryStream<Path> ds=Files.newDirectoryStream(dir)){
+    for(Path entry:ds){
+     try{
+      if(Files.isSymbolicLink(entry))continue;
+      if(Files.isDirectory(entry,LinkOption.NOFOLLOW_LINKS)){
+       if(source==null){
+        if(!watchAllowed(entry)||!entry.toRealPath().equals(entry))continue;
+       }else{
+        if(source.excludes(entry)||!FolderSettings.allowed(source.path().relativize(entry))||!entry.toRealPath().equals(entry))continue;
+       }
+       dirs.add(entry);
+      }else if(Files.isRegularFile(entry,LinkOption.NOFOLLOW_LINKS)){
+       if(accepted(entry))files.add(entry);
+      }
+     }catch(Exception ignored){}
+    }
+   }catch(IOException ignored){}
+   for(int i=dirs.size()-1;i>=0;i--)stack.push(dirs.get(i));
+   currentEntries=files;
+   entryIdx=0;
+  }
+
+  private void enqueueDiscovered(Path p,FolderSettings.Source source){
+   IndexQueue.Priority prio;
+   if(source==null||indexQueue.isActiveDir(p)){
+    prio=IndexQueue.Priority.ACTIVE_PROJECT;
+   }else{
+    long size=0;
+    try{size=Files.size(p);}catch(IOException ignored){}
+    prio=(size>=LARGE_FILE_BYTES||BINARY.contains(ext(p)))?IndexQueue.Priority.ARCHIVE_LARGE:IndexQueue.Priority.NORMAL_SCAN;
+   }
+   indexQueue.enqueue(p,prio,full);
+  }
  }
+
+ private void runPump(){
+  if(closing)return;
+  PerfLog.Scope trace=null;
+  PerfLog.Span scanSpan=null;
+  boolean didWork=false;
+  try{
+   while(!closing){
+    flushWatchPending(false);
+    if(scanRequested.getAndSet(false)){
+     boolean needFull=fullRequested||(System.currentTimeMillis()-lastFullScan>=FULL_SCAN_MS);
+     if(activeCursor==null||(needFull&&!activeCursor.full)){
+      fullRequested=false;
+      errors=0;
+      activeCursor=new ScanCursor(needFull);
+     }
+    }
+    if(activeCursor!=null&&!activeCursor.isDone()&&indexQueue.size()<128){
+     activeCursor.refill(64);
+    }
+    IndexQueue.Item item=indexQueue.poll(System.nanoTime());
+    if(item==null){
+     if(activeCursor!=null&&activeCursor.isDone()){
+      finishScanPass(activeCursor);
+      activeCursor=null;
+      didWork=true;
+      continue;
+     }
+     if(activeCursor!=null&&!activeCursor.isDone()){
+      activeCursor.refill(64);
+      continue;
+     }
+     break;
+    }
+    if(!didWork){
+     scanning=true;didWork=true;
+     String srcName=(activeCursor!=null&&activeCursor.full)||item.fullHash()?"index.full":"index.fast";
+     trace=PerfLog.background(srcName,"");
+     scanSpan=PerfLog.span("index.scan");
+    }
+    emitQueueTelemetry();
+    ProcessResult res=processQueuedItem(item);
+    if(res==ProcessResult.PREEMPTED){
+     indexQueue.requeue(item);
+     PerfLog.event("index.preempt",0,0,1,item.priority().rank,0,"yield_to_urgent");
+     continue;
+    }
+    if(res==ProcessResult.CHANGED||res==ProcessResult.DELETED){
+     pendingCommits++;
+     if(item.priority().rank<=IndexQueue.Priority.WATCHER.rank){
+      long mutationWait=PerfLog.now();
+      synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",mutationWait)){refreshIndex();}}
+      if(res==ProcessResult.CHANGED){
+       long availNs=Math.max(0L,System.nanoTime()-item.enqueuedAtNanos());
+       PerfLog.event("index.availability",0,availNs,1,item.priority().rank,0,item.priority().label);
+      }
+     }
+    }
+    long nowMs=System.currentTimeMillis();
+    if(pendingCommits>=COMMIT_EVERY||(pendingCommits>0&&nowMs-lastCommitMs>=COMMIT_MAX_DELAY_MS)){
+     flushPendingCommits();
+    }
+    if(activeCursor==null&&indexQueue.isEmpty()){
+     flushPendingCommits();
+     lastScan=System.currentTimeMillis();
+    }
+   }
+  }catch(CancellationException e){/* shutting down */}
+  catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName(),e);}
+  finally{
+   if(pendingCommits>0&&!closing&&indexQueue.isEmpty()&&(activeCursor==null||activeCursor.isDone())){
+    try{flushPendingCommits();}catch(Exception ignored){}
+   }
+   if(activeCursor==null&&indexQueue.isEmpty())scanning=false;
+   if(scanSpan!=null){scanSpan.count(errors);scanSpan.close();}
+   if(trace!=null)trace.close();
+  }
+ }
+
+ private void flushPendingCommits()throws IOException{
+  if(pendingCommits<=0)return;
+  long mutationWait=PerfLog.now();
+  synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
+  pendingCommits=0;
+  lastCommitMs=System.currentTimeMillis();
+ }
+
+ private void emitQueueTelemetry(){
+  long nowMs=System.currentTimeMillis();
+  if(nowMs-lastQueueEventMs<5_000L)return;
+  lastQueueEventMs=nowMs;
+  PerfLog.event("index.queue",0,0,indexQueue.size(),indexQueue.urgentCount(),indexQueue.oldestAgeMs(System.nanoTime()),
+      activeCursor!=null?"scanning":"queued");
+ }
+
+ private void finishScanPass(ScanCursor cursor)throws Exception{
+  try(var span=PerfLog.span("history.reconcile");var watch=PerfLog.watch("history.reconcile")){reconcileHistory();}
+  IndexSearcher searcher=manager.acquire();
+  try{
+   ScoreDoc after=null;Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.SHOULD).add(new TermQuery(new Term("kind","stat")),BooleanClause.Occur.SHOULD).build();
+   while(!closing){TopDocs hits=searcher.searchAfter(after,q,256);if(hits.scoreDocs.length==0)break;
+    for(ScoreDoc sd:hits.scoreDocs){Document d=searcher.storedFields().document(sd.doc);String id=d.get("source");
+     {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){String skill=d.get("skill");Path p;try{p=doc(skill,inSkill(id,skill));}catch(Exception e){p=null;}
+      if(p==null||!visible(p)||!relative(p).equals(id)||(!skill.startsWith(FolderSettings.PREFIX)&&!Files.isRegularFile(skillRoot(skill).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS))){writer.deleteDocuments(new Term("source",id));pendingCommits++;}}}}
+    }after=hits.scoreDocs[hits.scoreDocs.length-1];
+   }
+  }finally{manager.release(searcher);}
+  long mutationWait=PerfLog.now();
+  synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
+  pendingCommits=0;lastCommitMs=System.currentTimeMillis();
+  if(!closing){
+   lastScan=System.currentTimeMillis();
+   lastReconcile=lastScan;
+   if(cursor.full)lastFullScan=cursor.startedAt;
+   if(indexQueue.consumeOverflow())scanRequested.set(true);
+  }
+ }
+
+ private ProcessResult processQueuedItem(IndexQueue.Item item)throws Exception{
+  if(closing)throw new CancellationException();
+  Path p=item.path();
+  var src=external(p);
+  if(src==null&&!p.startsWith(root))return ProcessResult.UNCHANGED;
+  if(Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)){
+   BooleanSupplier preempt=()->item.priority().rank>=IndexQueue.Priority.NORMAL_SCAN.rank&&indexQueue.hasUrgent();
+   return scanFile(p,src,item.fullHash(),preempt);
+  }
+  if(!Files.notExists(p,LinkOption.NOFOLLOW_LINKS))return ProcessResult.UNCHANGED;
+  String id=relative(p);int slash=id.indexOf('/');if(slash<0)return ProcessResult.UNCHANGED;
+  String skill=id.substring(0,slash),path=inSkill(id,skill);
+  long mutationWait=PerfLog.now();
+  synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){
+   if(!Files.notExists(p,LinkOption.NOFOLLOW_LINKS))return ProcessResult.UNCHANGED;
+   history.delete(skill,path,"filesystem");
+   writer.deleteDocuments(new Term("source",id));
+   return ProcessResult.DELETED;
+  }}
+ }
+
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
  private boolean accepted(Path p){return TEXT.contains(ext(p))||BINARY.contains(ext(p));}
  private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())&&!s.excludes(p)).findFirst().orElse(null);}
@@ -216,11 +462,10 @@ final class Knowledge implements AutoCloseable {
  private static String inSkill(String source,String skill){return source.startsWith(skill+"/")?source.substring(skill.length()+1):source;}
  void requestScan(){requestScan(false);}
  /** full=true re-hashes every file (exact check for edits that keep size and timestamp). */
- void requestScan(boolean full){if(full)fullRequested=true;if(closing||!queued.compareAndSet(false,true))return;try{worker.execute(()->{queued.set(false);scanSafely();});}catch(RejectedExecutionException e){queued.set(false);}}
- private void scanSafely(){scanning=true;errors=0;
-  long started=System.currentTimeMillis();boolean full=fullRequested||started-lastFullScan>=FULL_SCAN_MS;fullRequested=false;
-  try(var trace=PerfLog.background(full?"index.full":"index.fast","");var span=PerfLog.span("index.scan")){scan(full);if(!closing){lastScan=System.currentTimeMillis();lastReconcile=lastScan;if(full)lastFullScan=started;}span.count(errors);}catch(CancellationException e){/* shutting down */}catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName(),e);}
-  finally{scanning=false;}
+ void requestScan(boolean full){
+  if(full)fullRequested=true;
+  scanRequested.set(true);
+  wakeWorker();
  }
  private void error(String msg){error(msg,null);}
  private void error(String msg,Exception cause){
@@ -238,40 +483,22 @@ final class Knowledge implements AutoCloseable {
    }
   }
  }
- private void scanFile(Path p,FolderSettings.Source source,boolean full,int[] pending)throws Exception{
-    if(closing)throw new CancellationException();
-    if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p)||!visible(p))return;
-    String id=relative(p),s=id.substring(0,id.indexOf('/'));
-    try{Filesafe.skill(s);if(source==null&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))return;if(source!=null&&!s.equals(source.id()))return;}catch(Exception e){return;}
-    long size,mtime;Document st;
-    try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);}
-    catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return;}
-    boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
-    if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return;}
-    try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file");var watch=PerfLog.watch("index.file")){span.count(size);if(index(p,id,s,size,mtime,same&&st.get("error")==null))pending[0]++;}
-    catch(CancellationException e){throw e;}
-    catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}pending[0]++;}
-    if(pending[0]>=COMMIT_EVERY){{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}}pending[0]=0;}
-
- }
- private void scan(boolean full)throws Exception{
-  int[] pending={0};
-  try(var paths=Files.walk(root)){var it=paths.iterator();while(it.hasNext())scanFile(it.next(),null,full,pending);}
-  for(var source:folders.get().sources())FolderSettings.visitFiles(source,p->scanFile(p,source,full,pending));
-  try(var span=PerfLog.span("history.reconcile");var watch=PerfLog.watch("history.reconcile")){reconcileHistory();}
-  // Paginate the source manifest in Lucene rather than holding the entire corpus in RAM.
-  IndexSearcher searcher=manager.acquire();
-  try{
-   // Sources and stat records (stats also cover files whose indexing failed).
-   ScoreDoc after=null;Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.SHOULD).add(new TermQuery(new Term("kind","stat")),BooleanClause.Occur.SHOULD).build();
-   while(true){TopDocs hits=searcher.searchAfter(after,q,256);if(hits.scoreDocs.length==0)break;
-    for(ScoreDoc sd:hits.scoreDocs){Document d=searcher.storedFields().document(sd.doc);String id=d.get("source");
-     {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){String skill=d.get("skill");Path p;try{p=doc(skill,inSkill(id,skill));}catch(Exception e){p=null;}
-      if(p==null||!visible(p)||!relative(p).equals(id)||(!skill.startsWith(FolderSettings.PREFIX)&&!Files.isRegularFile(skillRoot(skill).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))writer.deleteDocuments(new Term("source",id));}}}
-    }after=hits.scoreDocs[hits.scoreDocs.length-1];
-   }
-  }finally{manager.release(searcher);}
-  {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}}
+ private ProcessResult scanFile(Path p,FolderSettings.Source source,boolean full,BooleanSupplier preemptCheck)throws Exception{
+  if(closing)throw new CancellationException();
+  if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p)||!visible(p))return ProcessResult.UNCHANGED;
+  String id=relative(p),s=id.substring(0,id.indexOf('/'));
+  try{Filesafe.skill(s);if(source==null&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))return ProcessResult.UNCHANGED;if(source!=null&&!s.equals(source.id()))return ProcessResult.UNCHANGED;}catch(Exception e){return ProcessResult.UNCHANGED;}
+  long size,mtime;Document st;
+  try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);}
+  catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return ProcessResult.FAILED;}
+  boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
+  if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return ProcessResult.UNCHANGED;}
+  try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file");var watch=PerfLog.watch("index.file")){
+   span.count(size);
+   return index(p,id,s,size,mtime,same&&st.get("error")==null,preemptCheck);
+  }
+  catch(CancellationException e){throw e;}
+  catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}return ProcessResult.CHANGED;}
  }
  private int indexedFiles(){try{IndexSearcher s=manager.acquire();try{return s.count(new TermQuery(new Term("kind","source")));}finally{manager.release(s);}}catch(IOException e){return -1;}}
  private String indexedHash(String id)throws IOException{
@@ -292,8 +519,8 @@ final class Knowledge implements AutoCloseable {
  private Document base(String id,String skill,String hash,String kind){
   Document d=new Document();d.add(new StringField("source",id,Field.Store.YES));d.add(new StringField("skill",skill,Field.Store.YES));d.add(new StringField("kind",kind,Field.Store.NO));d.add(new StoredField("version",hash));return d;
  }
- /** Returns true when the index changed. statCurrent: the stored size/mtime already match and record success. */
- private boolean index(Path p,String id,String skill,long size,long mtime,boolean statCurrent)throws Exception{
+ /** Returns CHANGED, UNCHANGED, or PREEMPTED. Never publishes partial chunks to Lucene. */
+ private ProcessResult index(Path p,String id,String skill,long size,long mtime,boolean statCurrent,BooleanSupplier preemptCheck)throws Exception{
   String hash;try(var span=PerfLog.span("index.hash")){hash=Filesafe.sha(p);span.count(size);}
   String path=inSkill(id,skill);
   History.Head head=history.head(skill,path);
@@ -304,20 +531,20 @@ final class Knowledge implements AutoCloseable {
    }
   }
   if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id))){
-   if(statCurrent)return false;
+   if(statCurrent)return ProcessResult.UNCHANGED;
    long wait=PerfLog.now();
    synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
-    if(!head.equals(history.head(skill,path)))return false;
+    if(!head.equals(history.head(skill,path)))return ProcessResult.UNCHANGED;
     putStat(id,skill,size,mtime,null);
    }}
-   return true;
+   return ProcessResult.CHANGED;
   }
   if(head==null || !hash.equals(head.version())){
    String text;
    try(var span=PerfLog.span("index.extract")){text=archiveText(p);span.count(text.length());}
    long wait=PerfLog.now();
    synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
-    if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return false;}
+    if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return ProcessResult.UNCHANGED;}
     head=capture(skill,p,hash,text,"scan","filesystem",null);
    }}
   }
@@ -336,14 +563,20 @@ final class Knowledge implements AutoCloseable {
     String chunk=rows.getString("body");
     if(chunk.isBlank())continue;
     window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
-    if(window.size()==AdaptiveBatch.MAX_ITEMS){appendChunks(cache,block,window,offsets,id,skill,hash,head);window.clear();offsets.clear();}
+    if(window.size()==AdaptiveBatch.MAX_ITEMS){
+     if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
+     appendChunks(cache,block,window,offsets,id,skill,hash,head);window.clear();offsets.clear();
+    }
    }
-   if(!window.isEmpty())appendChunks(cache,block,window,offsets,id,skill,hash,head);
+   if(!window.isEmpty()){
+    if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
+    appendChunks(cache,block,window,offsets,id,skill,hash,head);
+   }
   }
   chunks.count(block.size()-1);}
-  // No commit per file: the scan commits in batches. A crash loses only uncommitted work, which the next scan redoes.
-  {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return false;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
-  return true;
+  // No forced fsync per file: urgent items trigger NRT refresh immediately, commits happen in batches or when idle.
+  {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return ProcessResult.UNCHANGED;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
+  return ProcessResult.CHANGED;
  }
  private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
                            String id,String skill,String hash,History.Head head)throws Exception{
@@ -398,9 +631,10 @@ final class Knowledge implements AutoCloseable {
    String hash=Filesafe.sha(text);
    Filesafe.version(p,hash);
    var v=capture(skill,p,hash,text,action,author,restored);
+   indexQueue.markActiveDir(p.getParent());
    return Map.of("skill",skill,"path",inSkill(relative(p),skill),"version",hash,
                  "revision",v.id(),"observed_at",History.instant(v.time()),"index_pending",true);
-  }finally{invalidate(p);}
+  }finally{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}
  }
  private Object restore(String skill,Path p,JsonNode a)throws Exception{
   String path=inSkill(relative(p),skill);
@@ -432,17 +666,26 @@ final class Knowledge implements AutoCloseable {
  }
  private void commitIndex()throws IOException{try(var span=PerfLog.span("lucene.commit")){writer.commit();}}
  private void refreshIndex()throws IOException{try(var span=PerfLog.span("lucene.refresh")){manager.maybeRefreshBlocking();}}
- private void invalidate(Path p)throws Exception{writer.deleteDocuments(new Term("source",relative(p)));commitIndex();refreshIndex();queueChanged(p);}
+ private void invalidate(Path p,IndexQueue.Priority priority)throws Exception{
+  writer.deleteDocuments(new Term("source",relative(p)));
+  refreshIndex();
+  enqueueImmediate(p,priority,false);
+ }
  private static String arg(JsonNode a,String k){JsonNode n=a.get(k);if(n==null||!n.isTextual())throw new IllegalArgumentException("Required string: "+k);return n.asText();}
  private static int num(JsonNode a,String k,int fallback,int lo,int hi){JsonNode n=a.get(k);if(n==null)return fallback;if(!n.isIntegralNumber()||!n.canConvertToInt()||n.asInt()<lo||n.asInt()>hi)throw new IllegalArgumentException("Invalid "+k);return n.asInt();}
  private Map<String,Object> page(List<?> all,int offset,int limit){int from=Math.min(offset,all.size()),to=(int)Math.min((long)from+limit,all.size());return Map.of("items",all.subList(from,to),"total",all.size(),"next_offset",to<all.size()?to:-1);}
  private Map<String,Object> read(String skill,Path p,int offset,int limit)throws Exception{
   if(!visible(p))throw new IllegalArgumentException("NOT_FOUND");
   String hash,text;try(var span=PerfLog.span("document.read")){hash=Filesafe.sha(p);text=extract(p);span.count(text.length());}if(!hash.equals(Filesafe.sha(p))){PerfLog.event("document.race",0,0,0,0,0,"changed_during_read");throw new IllegalArgumentException("VERSION_CONFLICT");}
+  String id=relative(p);
+  if(!hash.equals(indexedHash(id))){
+   indexQueue.markActiveDir(p.getParent());
+   enqueueImmediate(p,IndexQueue.Priority.RECENT_READ,false);
+  }
   int from=Math.min(offset,text.length()),to=(int)Math.min((long)from+limit,text.length());
   if(to<text.length()&&to>from&&Character.isHighSurrogate(text.charAt(to-1)))to--;
   if(to==from&&from<text.length())to=Math.min(from+2,text.length());
-  return Map.of("skill",skill,"path",inSkill(relative(p),skill),"version",hash,"text",text.substring(from,to),"next_offset",to<text.length()?to:-1,"total_chars",text.length());
+  return Map.of("skill",skill,"path",inSkill(id,skill),"version",hash,"text",text.substring(from,to),"next_offset",to<text.length()?to:-1,"total_chars",text.length());
  }
  Object call(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,false);}
  Object callRemote(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,true);}
@@ -450,7 +693,7 @@ final class Knowledge implements AutoCloseable {
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("index_queue",indexQueue.size()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -514,7 +757,7 @@ final class Knowledge implements AutoCloseable {
        var v=history.delete(s,path,author);
        yield Map.of("skill",s,"deleted",path,"version",v.version(),"revision",v.id(),
                     "observed_at",History.instant(v.time()),"index_pending",true);
-      }finally{invalidate(p);}
+      }finally{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}
      }
      String mode=arg(a,"mode"),text=arg(a,"text");
      if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported");
