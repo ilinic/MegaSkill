@@ -99,11 +99,11 @@ final class Knowledge implements AutoCloseable {
  }
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
  private boolean accepted(Path p){return TEXT.contains(ext(p))||BINARY.contains(ext(p));}
- private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())).findFirst().orElse(null);}
+ private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())&&!s.excludes(p)).findFirst().orElse(null);}
  private String relative(Path p){var s=external(p);return s==null?root.relativize(p).toString().replace(File.separatorChar,'/'):s.id()+"/"+s.path().relativize(p).toString().replace(File.separatorChar,'/');}
  void saveSettings(String paths,boolean model)throws Exception{synchronized(mutations){folders.save(paths,model);}analysis.settingsChanged();requestScan(true);}
  private Path skillRoot(String s)throws IOException{var x=folders.get().get(s);if(x!=null)return x.path();if(s.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("FOLDER_NOT_CONNECTED");return Filesafe.resolve(root,Filesafe.skill(s));}
- private Path doc(String s,String p)throws IOException{var x=folders.get().get(s);if(x!=null){Path f=Filesafe.resolve(x.path(),p);if(!FolderSettings.allowed(x.path().relativize(f)))throw new IllegalArgumentException("Excluded path");return f;}return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
+ private Path doc(String s,String p)throws IOException{var x=folders.get().get(s);if(x!=null){Path f=Filesafe.resolve(x.path(),p);if(x.excludes(f)||!FolderSettings.allowed(x.path().relativize(f)))throw new IllegalArgumentException("Excluded path");return f;}return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
  private boolean visible(Path p){try{var x=external(p);if(x!=null)return FolderSettings.safeFile(x,p)&&accepted(p);return p.startsWith(root)&&Filesafe.resolve(root,relative(p)).equals(p)&&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS);}catch(Exception e){return false;}}
  private String extract(Path p)throws Exception{
   if(Files.size(p)>128L*1024*1024)throw new IllegalArgumentException("Individual document exceeds 128 MiB safety limit; split it");
@@ -159,7 +159,7 @@ final class Knowledge implements AutoCloseable {
    while(true){TopDocs hits=searcher.searchAfter(after,q,256);if(hits.scoreDocs.length==0)break;
     for(ScoreDoc sd:hits.scoreDocs){Document d=searcher.storedFields().document(sd.doc);String id=d.get("source");
      {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){String skill=d.get("skill");Path p;try{p=doc(skill,inSkill(id,skill));}catch(Exception e){p=null;}
-      if(p==null||!visible(p)||(!skill.startsWith(FolderSettings.PREFIX)&&!Files.isRegularFile(skillRoot(skill).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))writer.deleteDocuments(new Term("source",id));}}}
+      if(p==null||!visible(p)||!relative(p).equals(id)||(!skill.startsWith(FolderSettings.PREFIX)&&!Files.isRegularFile(skillRoot(skill).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))writer.deleteDocuments(new Term("source",id));}}}
     }after=hits.scoreDocs[hits.scoreDocs.length-1];
    }
   }finally{manager.release(searcher);}

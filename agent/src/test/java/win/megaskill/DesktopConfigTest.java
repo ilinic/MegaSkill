@@ -19,4 +19,10 @@ class DesktopConfigTest {
  @Test void drawsTrayIconWithoutDisplay(){
   var icon=DesktopTray.image(Color.GREEN);assertEquals(32,icon.getWidth());assertEquals(32,icon.getHeight());assertEquals(Color.GREEN.getRGB(),icon.getRGB(25,25));
  }
+ @Test void maskIsNotAReplacementCredential(){
+  char[] mask=DesktopTray.SAVED_CREDENTIAL_MASK.toCharArray();
+  assertTrue(DesktopTray.reuseSavedCredential(true,mask));
+  assertFalse(DesktopTray.reuseSavedCredential(false,mask));
+  assertFalse(DesktopTray.reuseSavedCredential(true,"replacement".toCharArray()));
+ }
 }

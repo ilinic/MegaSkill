@@ -31,6 +31,9 @@ final class DesktopTray implements AutoCloseable {
  private JFrame window;
  private JLabel modelValue,indexValue,accountValue,message;
  private JPasswordField credential;
+ private boolean savedCredentialPlaceholder;
+ private boolean settingCredential;
+ static final String SAVED_CREDENTIAL_MASK="************";
  private JTextArea sourcePaths;
  private JCheckBox localModel;
  private JButton saveSources;
@@ -164,6 +167,14 @@ final class DesktopTray implements AutoCloseable {
   c.insets=new Insets(3,0,3,0);
   c.gridy=row++;p.add(new JLabel("<html>Sign in on the account page, click <b>Create credential</b>, paste it here and press Connect.<br>It is saved in the MegaSkill settings on this computer. Keep it private.</html>"),c);
   credential=new JPasswordField(38);
+  credential.getDocument().addDocumentListener(new javax.swing.event.DocumentListener(){
+   private void changed(){if(!settingCredential)savedCredentialPlaceholder=false;}
+   public void insertUpdate(javax.swing.event.DocumentEvent e){changed();}
+   public void removeUpdate(javax.swing.event.DocumentEvent e){changed();}
+   public void changedUpdate(javax.swing.event.DocumentEvent e){changed();}
+  });
+  credential.addFocusListener(new FocusAdapter(){@Override public void focusGained(FocusEvent e){if(savedCredentialPlaceholder)credential.selectAll();}});
+  showSavedCredential();
   JButton connect=new JButton("Connect");
   connect.addActionListener(e->connectFromWindow());credential.addActionListener(e->connectFromWindow());
   JPanel line=new JPanel(new BorderLayout(8,0));line.add(credential,BorderLayout.CENTER);line.add(connect,BorderLayout.EAST);
@@ -182,7 +193,7 @@ final class DesktopTray implements AutoCloseable {
   saveSources=new JButton("Save");saveSources.addActionListener(e->saveSources());c.gridy=row++;p.add(saveSources,c);
   loadSources();
   if(offline){credential.setEnabled(false);connect.setEnabled(false);}
-  window.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent e){credential.setText("");message.setText(" ");}});
+  window.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent e){showSavedCredential();message.setText(" ");}});
   window.setContentPane(p);window.pack();window.setMinimumSize(window.getSize());window.setLocationRelativeTo(null);
  }
  private void loadSources(){
@@ -198,17 +209,27 @@ final class DesktopTray implements AutoCloseable {
   c.gridx=1;c.weightx=1;p.add(value,c);return row+1;
  }
  private static JButton button(String text,Runnable action){JButton b=new JButton(text);b.addActionListener(e->action.run());return b;}
+ private void showSavedCredential(){
+  if(credential==null)return;
+  // Display a fixed placeholder, never the actual persisted token (nor its length).
+  boolean saved=Files.isRegularFile(home.resolve("pair.json"));
+  settingCredential=true;
+  try{credential.setText(saved?SAVED_CREDENTIAL_MASK:"");savedCredentialPlaceholder=saved;credential.setToolTipText(saved?"Credential saved. Select all and paste to replace.":"Paste device credential");}
+  finally{settingCredential=false;}
+ }
+ static boolean reuseSavedCredential(boolean placeholder,char[] raw){return placeholder&&java.util.Arrays.equals(raw,SAVED_CREDENTIAL_MASK.toCharArray());}
  private void connectFromWindow(){
-  char[] raw=credential.getPassword();credential.setText("");
+  char[] raw=credential.getPassword();
   try{
    if(closed||offline)return;
-   Main.savePair(home,Main.DEFAULT_GATEWAY,new String(raw).trim());
+   if(!reuseSavedCredential(savedCredentialPlaceholder,raw))Main.savePair(home,Main.DEFAULT_GATEWAY,new String(raw).trim());
+   showSavedCredential();
    if(knowledge!=null){connect();showMessage("Credential saved. Connecting...",false);}
    else showMessage("Credential saved. MegaSkill connects as soon as the model has loaded.",false);
    refresh();
   }catch(IllegalArgumentException e){showMessage("This is not a valid credential. Copy it again from the account page.",true);}
   catch(Exception e){showMessage("Could not save the credential ("+e.getClass().getSimpleName()+").",true);}
-  finally{java.util.Arrays.fill(raw,'\0');}
+  finally{java.util.Arrays.fill(raw,'\0');showSavedCredential();}
  }
  private void showMessage(String text,boolean problem){
   if(window==null){if(problem)JOptionPane.showMessageDialog(null,text,"MegaSkill",JOptionPane.ERROR_MESSAGE);return;}

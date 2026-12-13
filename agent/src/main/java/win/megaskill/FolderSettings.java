@@ -11,7 +11,10 @@ final class FolderSettings {
     static final String PREFIX="folder-";
     private static final Set<String> EXCLUDED=Set.of("node_modules","target","build","dist","out","vendor","__pycache__","coverage","bin","obj","secrets","credentials");
     private final Path file,library,home;
-    record Source(String id,Path path) {}
+    record Source(String id,Path path,List<Path> excluded) {
+        Source {excluded=List.copyOf(excluded);}
+        boolean excludes(Path candidate){return excluded.stream().anyMatch(candidate::startsWith);}
+    }
     record Config(List<Source> sources, boolean localModel) {
         Config { sources=List.copyOf(sources); }
         Source get(String id){return sources.stream().filter(s->s.id.equals(id)).findFirst().orElse(null);}
@@ -26,8 +29,7 @@ final class FolderSettings {
                 Path path=Path.of(p.asText()).toAbsolutePath().normalize();
                 // A temporarily unavailable drive must not erase the configuration or history.
                 if(Files.isDirectory(path))path=path.toRealPath();
-                validate(path,sources);
-                sources.add(source(path));
+                addSource(path,sources);
             }
             current=new Config(sources,n.path("localModel").asBoolean());
         }else current=new Config(List.of(),false);
@@ -37,27 +39,36 @@ final class FolderSettings {
         List<Source> sources=new ArrayList<>();
         for(String line:lines.split("\\R")){
             if(line.isBlank())continue;
-            Path p=Path.of(line.strip());
+            String value=line.strip();
+            if(value.length()>=2&&value.startsWith("\"")&&value.endsWith("\""))value=value.substring(1,value.length()-1);
+            if(value.isBlank())continue;
+            Path p=Path.of(value);
             if(!p.isAbsolute())throw new IllegalArgumentException("Use absolute folder paths");
             p=p.normalize();
             if(Files.isDirectory(p))p=p.toRealPath();
             else if(!configured(p))throw new IllegalArgumentException("Folder does not exist: "+p);
-            validate(p,sources);
-            sources.add(source(p));
+            addSource(p,sources);
         }
         Main.privateWrite(file,Main.JSON.writeValueAsString(Map.of("folders",sources.stream().map(s->s.path.toString()).toList(),"localModel",model)));
         current=new Config(sources,model);
     }
     private boolean configured(Path p){return current.sources.stream().anyMatch(s->s.path.equals(p));}
-    private void validate(Path p,List<Source> sources){
-        if(p.getParent()==null || p.startsWith(home)||home.startsWith(p)||p.startsWith(library)||library.startsWith(p))
-            throw new IllegalArgumentException("Choose a project folder outside the MegaSkill library and settings");
-        for(Source s:sources)if(p.startsWith(s.path)||s.path.startsWith(p))throw new IllegalArgumentException("Duplicate or overlapping folders");
+    private void addSource(Path p,List<Source> sources)throws Exception{
+        if(p.getParent()==null)throw new IllegalArgumentException("Choose a folder, not an entire drive");
+        // The managed library already has its own index and stable skill IDs.
+        if(p.startsWith(library))return;
+        // Never explicitly index private service files, even as a nested source.
+        if(p.startsWith(home))throw new IllegalArgumentException("MegaSkill settings cannot be indexed");
+        // Canonicalize the union independent of input order: ancestors cover descendants.
+        if(sources.stream().anyMatch(s->p.startsWith(s.path)))return;
+        int position=sources.size();
+        for(int i=sources.size()-1;i>=0;i--)if(sources.get(i).path.startsWith(p)){position=i;sources.remove(i);}
+        sources.add(position,source(p));
     }
-    static Source source(Path p)throws Exception{
+    private Source source(Path p)throws Exception{
         String name=p.getFileName().toString().replaceAll("[^a-zA-Z0-9_-]","-");
         if(name.length()>55)name=name.substring(0,55);
-        return new Source(PREFIX+name+"-"+Filesafe.sha(p.toString()).substring(0,16),p);
+        return new Source(PREFIX+name+"-"+Filesafe.sha(p.toString()).substring(0,16),p,List.of(library,home));
     }
     static boolean allowed(Path relative){
         for(Path part:relative){
@@ -69,7 +80,7 @@ final class FolderSettings {
     }
     static boolean safeFile(Source s,Path p){
         try{
-            return p.startsWith(s.path)&&allowed(s.path.relativize(p))&&!Files.isSymbolicLink(p)
+            return p.startsWith(s.path)&&!s.excludes(p)&&allowed(s.path.relativize(p))&&!Files.isSymbolicLink(p)
                 &&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)&&p.toRealPath().equals(p)
                 &&Filesafe.resolve(s.path,s.path.relativize(p).toString().replace(java.io.File.separatorChar,'/')).equals(p);
         }catch(Exception e){return false;}
@@ -79,7 +90,7 @@ final class FolderSettings {
         if(!Files.isDirectory(s.path)||!s.path.toRealPath().equals(s.path))return result;
         Files.walkFileTree(s.path,new SimpleFileVisitor<>(){
             @Override public FileVisitResult preVisitDirectory(Path d,BasicFileAttributes a)throws IOException{
-                if(!d.equals(s.path)&&(!allowed(s.path.relativize(d))||Files.isSymbolicLink(d)||!d.toRealPath().equals(d)))return FileVisitResult.SKIP_SUBTREE;
+                if(!d.equals(s.path)&&(s.excludes(d)||!allowed(s.path.relativize(d))||Files.isSymbolicLink(d)||!d.toRealPath().equals(d)))return FileVisitResult.SKIP_SUBTREE;
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path p,BasicFileAttributes a){if(safeFile(s,p))result.add(p);return FileVisitResult.CONTINUE;}
