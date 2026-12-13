@@ -108,6 +108,7 @@ final class PerfLog implements AutoCloseable {
   public void close(){if(set){if(previous==null)TRACE.remove();else TRACE.set(previous);}}
  }
  static boolean inRequest(){Trace t=TRACE.get();return t!=null&&!t.tool.isEmpty();}
+ static String currentTarget(){Trace t=TRACE.get();return t==null?"":t.target;}
  static Span span(String phase){return new Span(phase,0,0);}
  static Span lockSpan(String phase,long started){return new Span(phase,elapsed(started),0);}
  static final class Span implements AutoCloseable{
