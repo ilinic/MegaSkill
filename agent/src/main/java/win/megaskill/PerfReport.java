@@ -16,6 +16,7 @@ final class PerfReport {
  static Map<String,Object> report(Path dir)throws IOException{
   Map<String,Stats> phases=new TreeMap<>(),requests=new TreeMap<>();
   Map<String,Long> outcomes=new TreeMap<>();
+  Map<String,long[]> samples=new TreeMap<>();Map<String,Long> healthOutcomes=new TreeMap<>();
   Map<String,long[]> loss=new HashMap<>();Set<String> clients=new HashSet<>();
   long records=0,bad=0,earliest=Long.MAX_VALUE,latest=0,completed=0;
   for(int i=PerfLog.FILES-1;i>=0;i--){
@@ -33,6 +34,11 @@ final class PerfReport {
      if(phase.equals("logger.flush")){
       long[] v=loss.computeIfAbsent(run,x->new long[2]);v[0]=Math.max(v[0],e.path("count").asLong());v[1]=Math.max(v[1],e.path("active").asLong());continue;
      }
+     if(phase.startsWith("resource.")||phase.startsWith("cache.")){
+      long v=e.path("count").asLong();long[] a=samples.computeIfAbsent(phase,x->new long[]{0,0,Long.MAX_VALUE,Long.MIN_VALUE,0});
+      a[0]++;a[1]+=v;a[2]=Math.min(a[2],v);a[3]=Math.max(a[3],v);a[4]=v;
+     }
+     if(phase.equals("sqlite.failure")||phase.startsWith("watchdog.")||phase.equals("temporal.deferred")||phase.equals("temporal.failure")||phase.equals("index.failure"))healthOutcomes.merge(phase+" | "+e.path("outcome").asText(),1L,Long::sum);
      phases.computeIfAbsent(phase+" | "+source,x->new Stats()).add(wait,duration);
      if(phase.equals("request.run")||phase.equals("relay.rejected")){
       String outcome=e.path("outcome").asText("unknown");outcomes.merge(outcome,1L,Long::sum);
@@ -46,8 +52,9 @@ final class PerfReport {
   }
   Map<String,Object> phaseStats=new TreeMap<>(),requestStats=new TreeMap<>();
   phases.forEach((k,v)->phaseStats.put(k,v.result()));requests.forEach((k,v)->requestStats.put(k,v.result()));
+  Map<String,Object> resourceStats=new TreeMap<>();samples.forEach((key,a)->resourceStats.put(key,Map.of("samples",a[0],"sum",a[1],"min",a[2],"max",a[3],"last",a[4])));
   long dropped=0,lost=0;for(long[] v:loss.values()){dropped+=v[0];lost+=v[1];}
-  return Map.ofEntries(Map.entry("records",records),Map.entry("malformed_lines",bad),Map.entry("completed_requests",completed),Map.entry("distinct_observed_clients",clients.size()),Map.entry("first_ts",earliest==Long.MAX_VALUE?0:earliest),Map.entry("last_ts",latest),Map.entry("observed_requests_per_second",latest>earliest?completed*1000.0/(latest-earliest):0),Map.entry("reported_drops",dropped),Map.entry("reported_disk_loss",lost),Map.entry("request_outcomes",outcomes),Map.entry("phases",phaseStats),Map.entry("request_latency_including_queue",requestStats));
+  return Map.ofEntries(Map.entry("records",records),Map.entry("malformed_lines",bad),Map.entry("completed_requests",completed),Map.entry("distinct_observed_clients",clients.size()),Map.entry("first_ts",earliest==Long.MAX_VALUE?0:earliest),Map.entry("last_ts",latest),Map.entry("observed_requests_per_second",latest>earliest?completed*1000.0/(latest-earliest):0),Map.entry("reported_drops",dropped),Map.entry("reported_disk_loss",lost),Map.entry("request_outcomes",outcomes),Map.entry("resource_and_cache_samples",resourceStats),Map.entry("health_outcomes",healthOutcomes),Map.entry("phases",phaseStats),Map.entry("request_latency_including_queue",requestStats));
  }
  static void print(Path dir)throws Exception{System.out.println(Main.JSON.writerWithDefaultPrettyPrinter().writeValueAsString(report(dir)));}
 }

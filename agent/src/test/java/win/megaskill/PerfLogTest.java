@@ -24,7 +24,10 @@ class PerfLogTest {
   }
   assertFalse(PerfLog.enabled());
   try(var paths=Files.list(dir)){
-   var logs=paths.toList();assertTrue(logs.size()<=4);assertFalse(logs.isEmpty());
+   var all=paths.toList();var logs=all.stream().filter(f->f.getFileName().toString().startsWith("performance.")).toList();
+   var rollups=all.stream().filter(f->f.getFileName().toString().startsWith("rollup-")).toList();
+   assertTrue(rollups.size()<=6);assertFalse(rollups.isEmpty());
+   for(Path f:rollups){assertTrue(Files.size(f)<=PerfHealth.LIMIT);for(String line:Files.readAllLines(f)){assertFalse(line.contains("private/path.md"));assertFalse(line.contains("bad secret"));assertTrue(Main.JSON.readTree(line).has("phases"));}}assertTrue(logs.size()<=4);assertFalse(logs.isEmpty());
    for(Path f:logs){assertTrue(Files.size(f)<=16384);for(String line:Files.readAllLines(f)){
     assertFalse(line.contains("bad secret"));assertFalse(line.contains("private/path.md"));
     assertTrue(Main.JSON.readTree(line).has("phase"));

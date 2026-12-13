@@ -51,7 +51,7 @@ final class AnalysisWorker implements AutoCloseable {
                 status="Analyzing (first use downloads the model)";
                 LocalModel m=model.updateAndGet(old->old==null?new LocalModel(home):old);
                 if(!folders.get().localModel()||closed)return;
-                try{candidate=m.analyze(job.body());}catch(IllegalArgumentException badOutput){history.deferAnalysis(job);status="Candidate deferred: invalid model output";return;}
+                try(var trace=PerfLog.background("analysis.local","");var span=PerfLog.span("analysis.inference");var watch=PerfLog.watch("analysis.inference")){candidate=m.analyze(job.body());}catch(IllegalArgumentException badOutput){history.deferAnalysis(job);status="Candidate deferred: invalid model output";return;}
             }
             if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())return;
             if(job.skill().startsWith(FolderSettings.PREFIX)&&folders.get().get(job.skill())==null)return;

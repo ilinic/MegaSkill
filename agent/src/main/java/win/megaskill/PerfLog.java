@@ -123,6 +123,13 @@ final class PerfLog implements AutoCloseable {
   p.queue.offer(new Event(System.currentTimeMillis(),p.run,t.id,t.client,t.source,t.tool,t.target,
       Thread.currentThread().getName(),phase,us(waitNanos),us(runNanos),count,queued,busy,outcome));
  }
+ static void slow(Watch w,long duration){
+  PerfLog p=active;if(p==null||p.closing.get()||p.watches.get(w.thread)!=w)return;
+  if(!p.slots.tryAcquire()){p.dropped.incrementAndGet();return;}
+  Trace t=w.trace;
+  p.queue.offer(new Event(System.currentTimeMillis(),p.run,t.id,t.client,t.source,t.tool,t.target,
+      "thread-"+w.thread,"watchdog.slow",0,us(duration),w.thread,0,0,w.phase));
+ }
  static String outcome(Object value){
   if(value instanceof Map<?,?> m&&m.containsKey("error")){
    Object err=m.get("error");String s=err instanceof String st?st:"";

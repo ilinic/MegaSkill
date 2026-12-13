@@ -17,9 +17,9 @@ final class PerfHealth {
  PerfHealth(Path dir){this.dir=dir;}
  long errors(){return failures.get();}
  private static final class Stats{
-  long n,wait,run,maxWait,maxRun,count;
-  void add(PerfLog.Event e){n++;wait+=e.wait_us();run+=e.run_us();maxWait=Math.max(maxWait,e.wait_us());maxRun=Math.max(maxRun,e.run_us());count+=e.count();}
-  Map<String,Long> value(){return Map.of("events",n,"wait_us_sum",wait,"run_us_sum",run,"wait_us_max",maxWait,"run_us_max",maxRun,"count_sum",count);}
+  long n,wait,run,maxWait,maxRun,count,minCount=Long.MAX_VALUE,maxCount=Long.MIN_VALUE,lastCount;
+  void add(PerfLog.Event e){n++;wait+=e.wait_us();run+=e.run_us();maxWait=Math.max(maxWait,e.wait_us());maxRun=Math.max(maxRun,e.run_us());count+=e.count();minCount=Math.min(minCount,e.count());maxCount=Math.max(maxCount,e.count());lastCount=e.count();}
+  Map<String,Long> value(){return Map.of("events",n,"wait_us_sum",wait,"run_us_sum",run,"wait_us_max",maxWait,"run_us_max",maxRun,"count_sum",count,"count_min",minCount,"count_max",maxCount,"count_last",lastCount);}
  }
  private static final class Bucket{
   final String name;final long period;long start=-1;
@@ -74,7 +74,7 @@ final class PerfHealth {
    for(var w:watches){
     long duration=PerfLog.elapsed(w.start);
     if(duration>=30_000_000_000L)
-     PerfLog.event("watchdog.slow",0,duration,w.thread,0,0,w.phase);
+     PerfLog.slow(w,duration);
    }
    if(now-lastDeadlock>=30_000){
     lastDeadlock=now;long[] dead=threads.findDeadlockedThreads();
