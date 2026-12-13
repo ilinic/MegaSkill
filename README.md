@@ -11,6 +11,14 @@ MegaSkill is an open-source local RAG and persistent agent knowledge system with
 
 [Project website](https://megaskill.onmcp.run/) · [Quick start](#windows--one-step-setup) · [Architecture](docs/ARCHITECTURE.md) · [Agent handoff](AGENTS.md)
 
+## Install with AI
+
+Ask your local AI coding agent (Codex, Claude Code, Gemini CLI, Antigravity, or another MCP-capable agent with terminal access):
+
+> Install MegaSkill from https://github.com/ilinic/MegaSkill and connect it to yourself as a persistent knowledge base.
+
+Agents: follow the [AI installation instructions in AGENTS.md](AGENTS.md#installation-by-ai-agents). Build locally using the existing setup; no GitHub release, cloud deployment or account is required for local MCP. Ask for permission where the host requires it.
+
 ## Why MegaSkill?
 
 An ordinary AI skill teaches an agent **how to work**. But as research accumulates, static instructions and supporting documents become increasingly difficult to navigate within a limited model context. Semantic retrieval is not built into the ordinary skill-file format.
