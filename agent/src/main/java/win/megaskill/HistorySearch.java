@@ -25,7 +25,7 @@ final class HistorySearch {
             r.getString("version"),r.getLong("observed"),r.getString("body"),score);
     }
 
-    static Object search(History store,Embedder model,String skill,String query,long at,float[] vector,int k) throws Exception {
+    static Object search(History store,Embedder model,String skill,String query,long at,float[] vector,int k) throws Exception {try(var span=PerfLog.span("history.search.exact");var watch=PerfLog.watch("history.search.exact")){
         int window=Math.min(k*4,80);
         Comparator<Hit> order=Comparator.comparingDouble(Hit::score)
             .thenComparingInt(h->h.key.revision).thenComparingInt(h->h.key.offset);
@@ -51,7 +51,7 @@ final class HistorySearch {
                 while(r.next()){
                     byte[] bytes=r.getBytes("vector");
                     float[] value;
-                    if(bytes!=null) value=History.decode(bytes);
+                    if(bytes!=null){PerfLog.cache(true);value=History.decode(bytes);}
                     else {
                         String body=r.getString("body");
                         if(body.isBlank())continue;
@@ -64,7 +64,7 @@ final class HistorySearch {
                     }
                 }
             }
-            c.commit();
+            try(var commit=PerfLog.span("sqlite.commit")){c.commit();}
         }
         Map<Key,Hit> hits=new LinkedHashMap<>();
         Map<Key,Double> scores=new HashMap<>();
@@ -83,5 +83,5 @@ final class HistorySearch {
                 "observed_at",History.instant(h.observed),"offset",h.key.offset,"text",h.text,
                 "rrf_score",scores.get(h.key),"matched_by",matches.get(h.key))).toList();
         return Map.of("skill",skill,"at",History.instant(at),"results",results,"retrieval_mode","exact_history","approximate",false);
-    }
+    }catch(Exception e){PerfLog.sqlFailure(e);throw e;}}
 }

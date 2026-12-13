@@ -30,6 +30,9 @@ final class PerfLog implements AutoCloseable {
  private final AtomicLong dropped=new AtomicLong(),lost=new AtomicLong(),written=new AtomicLong();
  private final AtomicBoolean closing=new AtomicBoolean();
  private final Thread writer;
+ private final PerfHealth health;
+ private final LongAdder cacheHits=new LongAdder(),cacheMisses=new LongAdder();
+ private final ConcurrentHashMap<Long,Watch> watches=new ConcurrentHashMap<>();
  private final String run=java.util.UUID.randomUUID().toString();
  private OutputStream out;
  private long bytes,reportedDropped,reportedLost;
@@ -38,7 +41,7 @@ final class PerfLog implements AutoCloseable {
               String thread,String phase,long wait_us,long run_us,long count,long queued,long active,String outcome){}
  private PerfLog(Path dir,int capacity,int files,long fileBytes,long flushMs){
   this.dir=dir;this.capacity=capacity;this.files=files;this.fileBytes=fileBytes;this.flushMs=flushMs;
-  slots=new Semaphore(capacity);
+  slots=new Semaphore(capacity);health=new PerfHealth(dir);
   writer=new Thread(this::loop,"megaskill-perf-writer");writer.setDaemon(true);writer.setPriority(Thread.MIN_PRIORITY);
  }
  static PerfLog start(Path home){
@@ -52,6 +55,27 @@ final class PerfLog implements AutoCloseable {
   event("logger.start",0,0,capacity,files,fileBytes,"ready");return p;
  }
  static boolean enabled(){return active!=null;}
+ static void cache(boolean hit){PerfLog p=active;if(p!=null){if(hit)p.cacheHits.increment();else p.cacheMisses.increment();}}
+ static void sqlFailure(Throwable error){
+  if(!enabled())return;
+  Throwable e=error;for(int i=0;e!=null&&i<6;i++,e=e.getCause())if(e instanceof java.sql.SQLException sql){
+   int code=sql.getErrorCode();int primary=code&255;
+   event("sqlite.failure",0,0,code,0,0,primary==5?"busy":primary==6?"locked":"sql_error");return;
+  }
+ }
+ static Watch watch(String phase){
+  PerfLog p=active;if(p==null)return Watch.DISABLED;
+  long id=Thread.currentThread().threadId();Trace trace=TRACE.get();
+  Watch w=new Watch(p,id,phase,trace==null?EMPTY:trace,p.watches.get(id));
+  p.watches.put(id,w);return w;
+ }
+ static final class Watch implements AutoCloseable{
+  static final Watch DISABLED=new Watch(null,0,"",EMPTY,null);
+  final PerfLog owner;final long thread,start;final String phase;final Trace trace;final Watch previous;
+  Watch(PerfLog p,long thread,String phase,Trace trace,Watch previous){owner=p;this.thread=thread;this.phase=phase;this.trace=trace;this.previous=previous;start=now();}
+  public void close(){if(owner!=null){if(previous==null)owner.watches.remove(thread,this);else owner.watches.replace(thread,this,previous);}}
+ }
+
  static long now(){return System.nanoTime();}
  static long us(long nanos){return Math.max(0,nanos/1000);}
  static long elapsed(long since){return System.nanoTime()-since;}
@@ -110,7 +134,7 @@ final class PerfLog implements AutoCloseable {
  }
  static Map<String,Object> status(){
   PerfLog p=active;if(p==null)return Map.of("enabled",false);
-  return Map.of("enabled",true,"buffered",p.capacity-p.slots.availablePermits(),"dropped",p.dropped.get(),"lost_on_disk_error",p.lost.get(),"written",p.written.get(),"max_bytes",p.fileBytes*p.files);
+  return Map.of("enabled",true,"buffered",p.capacity-p.slots.availablePermits(),"dropped",p.dropped.get(),"lost_on_disk_error",p.lost.get(),"written",p.written.get(),"max_bytes",p.fileBytes*p.files,"cache_hits",p.cacheHits.sum(),"cache_misses",p.cacheMisses.sum(),"rollup_errors",p.health.errors());
  }
  private Path path(int generation){return dir.resolve(generation==0?"performance.jsonl":"performance."+generation+".jsonl");}
  private void openFile()throws IOException{
@@ -135,7 +159,7 @@ final class PerfLog implements AutoCloseable {
   // Drain at most one full buffer per cycle, and report exact totals for missing records.
   long n=0;Event e;
   try{
-   while(n<capacity&&(e=queue.poll())!=null){slots.release();n++;write(e);}
+   while(n<capacity&&(e=queue.poll())!=null){slots.release();n++;health.record(e);write(e);}
    write(new Event(System.currentTimeMillis(),run,"","","","","","megaskill-perf-writer","logger.flush",
      0,0,dropped.get(),capacity-slots.availablePermits(),lost.get(),"cumulative"));
    if(out!=null)out.flush();written.addAndGet(n);reportedDropped=dropped.get();reportedLost=lost.get();
@@ -149,10 +173,11 @@ final class PerfLog implements AutoCloseable {
    while(!closing.get()){
     try{Thread.sleep(flushMs);}catch(InterruptedException ignored){}
     if(!queue.isEmpty()||dropped.get()!=reportedDropped||lost.get()!=reportedLost)flushBatch();
+    health.tick(cacheHits.sum(),cacheMisses.sum(),watches.values());
    }
    // Producers are disabled; drain any remaining events on orderly exit.
    while(!queue.isEmpty()){flushBatch();if(out==null&& !queue.isEmpty()){Event e;while((e=queue.poll())!=null){slots.release();lost.incrementAndGet();}break;}}
-  }finally{if(out!=null)try{out.close();}catch(IOException ignored){}}
+  }finally{health.close();if(out!=null)try{out.close();}catch(IOException ignored){}}
  }
  @Override public void close(){
   if(!closing.compareAndSet(false,true))return;

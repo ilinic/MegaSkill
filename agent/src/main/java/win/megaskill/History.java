@@ -66,14 +66,14 @@ final class History implements AutoCloseable {
         try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);}catch(Exception e){writer.close();throw e;}
     }
 
-    Connection open() throws SQLException {
+    Connection open() throws SQLException {try(var timing=PerfLog.span("sqlite.open")){
         Connection c = DriverManager.getConnection(url);
         try (Statement st = c.createStatement()) {
             st.execute("PRAGMA foreign_keys=ON");
             st.execute("PRAGMA busy_timeout=5000");
         } catch(SQLException e) { c.close(); throw e; }
         return c;
-    }
+    }}
 
     static PreparedStatement sql(Connection c, String query, Object... args) throws SQLException {
         PreparedStatement p = c.prepareStatement(query);
@@ -84,7 +84,7 @@ final class History implements AutoCloseable {
     }
 
     private static void update(Connection c, String query, Object... args) throws SQLException {
-        try (var p = sql(c,query,args)) { p.executeUpdate(); }
+        try (var p = sql(c,query,args);var timing=PerfLog.span("sqlite.update")) { p.executeUpdate(); }
     }
     private static long scalar(Connection c, String query, Object... args) throws SQLException {
         try (var p=sql(c,query,args); var r=p.executeQuery()) {
@@ -108,12 +108,12 @@ final class History implements AutoCloseable {
             return r.next()?new Head(r.getInt(1),r.getString(2),r.getBoolean(3),r.getLong(4)):null;
         }
     }
-    synchronized Head head(String skill,String path) throws SQLException { return head(writer,skill,path); }
-    synchronized void registerSources(List<FolderSettings.Source> sources)throws SQLException{externalIdentity.register(sources);}
-    synchronized boolean adoptExternal(String skill,String path,Path absolute,Set<String> active)throws SQLException{return externalIdentity.adopt(skill,path,absolute,active);}
+    Head head(String skill,String path) throws SQLException {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.head.lock",waiting)){ return head(writer,skill,path); }}}
+    void registerSources(List<FolderSettings.Source> sources)throws SQLException{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.registerSources.lock",waiting)){externalIdentity.register(sources);}}}
+    boolean adoptExternal(String skill,String path,Path absolute,Set<String> active)throws SQLException{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.adoptExternal.lock",waiting)){return externalIdentity.adopt(skill,path,absolute,active);}}}
 
     record Source(long id,String skill,String path) {}
-    synchronized List<Source> liveAfter(long after) throws SQLException {
+    List<Source> liveAfter(long after) throws SQLException {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.liveAfter.lock",waiting)){
         List<Source> rows=new ArrayList<>();
         try (var p=sql(writer,"""
             SELECT id,skill,path FROM documents d WHERE id>? AND
@@ -123,11 +123,11 @@ final class History implements AutoCloseable {
             while(r.next()) rows.add(new Source(r.getLong(1),r.getString(2),r.getString(3)));
         }
         return rows;
-    }
+    }}}
 
     // Paragraph breaks are stable anchors. Every character (including CRLF) belongs to exactly one piece.
     record Piece(int pos,String text,String sha) {}
-    List<Piece> split(String text) throws Exception {
+    List<Piece> split(String text) throws Exception {try(var timing=PerfLog.span("history.split")){
         List<Piece> pieces=new ArrayList<>();
         for (int start=0; start<text.length();) {
             int end=Math.min(start+1400,text.length());
@@ -150,16 +150,16 @@ final class History implements AutoCloseable {
             pieces.add(new Piece(start,part,Filesafe.sha(part)));
             start=end;
         }
-        return pieces;
-    }
+        timing.count(pieces.size());return pieces;
+    }}
 
     // All document changes enter under Knowledge.mutations. A failed manifest never becomes a partial revision.
     Head record(String skill,String path,String hash,String text,BasicFileAttributes attrs,
                              String action,String author,Integer restoredFrom,boolean restorable) throws Exception {
         return record(skill,path,hash,text,attrs,action,author,restoredFrom,restorable,text);
     }
-    synchronized Head record(String skill,String path,String hash,String text,BasicFileAttributes attrs,
-                             String action,String author,Integer restoredFrom,boolean restorable,String searchable) throws Exception {
+    Head record(String skill,String path,String hash,String text,BasicFileAttributes attrs,
+                             String action,String author,Integer restoredFrom,boolean restorable,String searchable) throws Exception {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.record.lock",waiting)){
         Head prev=head(skill,path);
         boolean deleted=text==null;
         if(deleted && (prev==null || prev.deleted)) return prev;
@@ -168,6 +168,8 @@ final class History implements AutoCloseable {
         long observed=Math.max(System.currentTimeMillis(),prev==null?0:prev.time+1);
         List<Piece> parts=deleted ? List.of() : split(searchable);
         List<Piece> original=Objects.equals(text,searchable) ? List.of() : split(text);
+        try(var tx=PerfLog.span("sqlite.revision.transaction")){
+        tx.count(parts.size()+original.size());
         writer.setAutoCommit(false);
         try {
             update(writer,"INSERT OR IGNORE INTO documents(skill,path) VALUES(?,?)",skill,path);
@@ -184,19 +186,19 @@ final class History implements AutoCloseable {
                 addParts(insert,link,revision,parts,0);
                 addParts(insert,link,revision,original,1);
             }
-            writer.commit();
+            try(var commit=PerfLog.span("sqlite.commit")){writer.commit();}
             return new Head(revision,hash,deleted,observed);
-        } catch(Exception e) { writer.rollback(); throw e; }
-        finally { writer.setAutoCommit(true); }
-    }
+        } catch(Exception e) { PerfLog.sqlFailure(e);try(var rollback=PerfLog.span("sqlite.rollback")){writer.rollback();}throw e; }
+        finally { writer.setAutoCommit(true); }}
+    }}}
     private static void addParts(PreparedStatement insert, PreparedStatement link, int revision,
-                                 List<Piece> pieces,int original) throws SQLException {
+                                 List<Piece> pieces,int original) throws SQLException {try(var timing=PerfLog.span("sqlite.chunk.batch")){timing.count(pieces.size());
         for(Piece part:pieces) {
             insert.setString(1,part.sha); insert.setString(2,part.text); insert.executeUpdate();
             link.setInt(1,revision); link.setInt(2,part.pos); link.setString(3,part.sha);
             link.setInt(4,original); link.executeUpdate();
         }
-    }
+    }}
     Head delete(String skill,String path,String author) throws Exception {
         return record(skill,path,null,null,null,"delete",author,null,false);
     }
@@ -291,7 +293,7 @@ final class History implements AutoCloseable {
     }
 
     // Event streams survive document edits. Compare-and-swap on the last event prevents lost decisions.
-    synchronized Object addEvent(String skill,JsonNode a) throws Exception {
+    Object addEvent(String skill,JsonNode a) throws Exception {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.addEvent.lock",waiting)){
         String idea=a.get("idea").asText(), status=a.get("status").asText(), note=a.get("note").asText();
         String previous="new",author=a.path("author").asText("mcp");
         if(idea.isBlank()||note.isBlank()||author.isBlank()) throw new IllegalArgumentException("Blank event field");
@@ -315,7 +317,7 @@ final class History implements AutoCloseable {
         update(writer,"INSERT INTO knowledge_events(skill,idea,observed,status,note,author,revision,previous,version) VALUES(?,?,?,?,?,?,?,?,?)",
             skill,idea,now,status,note,author,source,previous,version);
         return Map.of("skill",skill,"idea",idea,"version",version,"status",status,"observed_at",instant(now));
-    }
+    }}}
 
     Object events(String skill,JsonNode a) throws Exception {
         int offset=a.path("offset").asInt(0),limit=a.path("limit").asInt(20);
@@ -400,7 +402,7 @@ final class History implements AutoCloseable {
         return scores.entrySet().stream().sorted(Map.Entry.<String,Double>comparingByValue().reversed())
             .limit(3).map(Map.Entry::getKey).toList();
     }
-    synchronized void finishAnalysis(AnalysisJob job,String candidate)throws Exception{
+    void finishAnalysis(AnalysisJob job,String candidate)throws Exception{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.finishAnalysis.lock",waiting)){
         if(candidate!=null && !candidate.isBlank()){
             // Stable candidate ID makes retries harmless. Never infer verification from a model response.
             String idea="auto-"+Filesafe.sha(job.path+"\n"+job.body).substring(0,32);
@@ -421,13 +423,13 @@ final class History implements AutoCloseable {
         }
         update(writer,"INSERT OR IGNORE INTO analysis_done(revision,chunk) VALUES(?,?)",job.revision,job.chunk);
         update(writer,"DELETE FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);
-    }
-    synchronized void deferAnalysis(AnalysisJob job)throws SQLException{
+    }}}
+    void deferAnalysis(AnalysisJob job)throws SQLException{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.deferAnalysis.lock",waiting)){
         long attempts=0;
         try(var p=sql(writer,"SELECT attempts FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);var r=p.executeQuery()){if(r.next())attempts=r.getLong(1);}
         long delay=Math.min(86_400_000L,60_000L*(1L<<Math.min(attempts,10)));
         update(writer,"INSERT OR REPLACE INTO analysis_retry(revision,chunk,attempts,retry_at) VALUES(?,?,?,?)",job.revision,job.chunk,attempts+1,System.currentTimeMillis()+delay);
-    }
+    }}}
 
     static byte[] encode(float[] vector) {
         ByteBuffer b=ByteBuffer.allocate(vector.length*Float.BYTES);
@@ -439,13 +441,13 @@ final class History implements AutoCloseable {
         ByteBuffer.wrap(vector).asFloatBuffer().get(v);
         return v;
     }
-    static float[] cached(Connection c,long chunk,String text,Embedder model) throws Exception {
+    static float[] cached(Connection c,long chunk,String text,Embedder model) throws Exception {try(var timing=PerfLog.span("sqlite.embedding.cache")){
         try(var p=sql(c,"SELECT vector FROM embeddings WHERE chunk=? AND model=?",chunk,MODEL); var r=p.executeQuery()) {
-            if(r.next()) return decode(r.getBytes(1));
+            if(r.next()){PerfLog.cache(true);return decode(r.getBytes(1));}
         }
-        float[] vector=model.embed("passage: "+text);
+        PerfLog.cache(false);float[] vector=model.embed("passage: "+text);
         update(c,"INSERT OR IGNORE INTO embeddings(chunk,model,vector) VALUES(?,?,?)",chunk,MODEL,encode(vector));
         return vector;
-    }
+    }}
     @Override public void close() throws SQLException { writer.close(); }
 }

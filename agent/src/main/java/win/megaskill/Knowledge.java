@@ -249,9 +249,9 @@ final class Knowledge implements AutoCloseable {
     catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return;}
     boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
     if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return;}
-    try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file")){span.count(size);if(index(p,id,s,size,mtime,same&&st.get("error")==null))pending[0]++;}
+    try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file");var watch=PerfLog.watch("index.file")){span.count(size);if(index(p,id,s,size,mtime,same&&st.get("error")==null))pending[0]++;}
     catch(CancellationException e){throw e;}
-    catch(Exception e){String why=e.getClass().getSimpleName();error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}pending[0]++;}
+    catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}pending[0]++;}
     if(pending[0]>=COMMIT_EVERY){{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}}pending[0]=0;}
 
  }
@@ -259,7 +259,7 @@ final class Knowledge implements AutoCloseable {
   int[] pending={0};
   try(var paths=Files.walk(root)){var it=paths.iterator();while(it.hasNext())scanFile(it.next(),null,full,pending);}
   for(var source:folders.get().sources())FolderSettings.visitFiles(source,p->scanFile(p,source,full,pending));
-  reconcileHistory();
+  try(var span=PerfLog.span("history.reconcile");var watch=PerfLog.watch("history.reconcile")){reconcileHistory();}
   // Paginate the source manifest in Lucene rather than holding the entire corpus in RAM.
   IndexSearcher searcher=manager.acquire();
   try{
@@ -323,6 +323,7 @@ final class Knowledge implements AutoCloseable {
    }}
   }
   List<Document> block=new ArrayList<>();
+  try(var chunks=PerfLog.span("index.chunks")){
   Document source=base(id,skill,hash,"source");
   source.add(new StoredField("revision",head.id()));
   block.add(source);
@@ -343,6 +344,7 @@ final class Knowledge implements AutoCloseable {
     block.add(d);
    }
   }
+  chunks.count(block.size()-1);}
   // No commit per file: the scan commits in batches. A crash loses only uncommitted work, which the next scan redoes.
   {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return false;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
   return true;
@@ -435,7 +437,7 @@ final class Knowledge implements AutoCloseable {
  }
  Object call(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,false);}
  Object callRemote(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,true);}
- private Object call(String name,JsonNode a,boolean writable,boolean remote)throws Exception{
+ private Object call(String name,JsonNode a,boolean writable,boolean remote)throws Exception{try(var watch=PerfLog.watch("request."+PerfLog.toolName(name))){
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
@@ -513,7 +515,7 @@ final class Knowledge implements AutoCloseable {
    }
    default->throw new IllegalArgumentException("Unknown tool");
   };
- }
+ }catch(Exception e){PerfLog.sqlFailure(e);throw e;}}
  private float[] queryVector(String text)throws Exception{
   // Queries may be up to 4000 characters; keep the leading part that fits the 512-token model window.
   String q="query: "+text;
