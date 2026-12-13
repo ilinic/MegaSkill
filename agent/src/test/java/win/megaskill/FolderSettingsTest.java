@@ -36,6 +36,6 @@ class FolderSettingsTest {
   assertThrows(IllegalArgumentException.class,()->settings.save("relative/path",false));
   settings.save(project.toString(),false);
   var src=settings.get().sources().getFirst();
-  assertEquals(java.util.List.of(doc),FolderSettings.files(src));
+  assertEquals(java.util.List.of(doc.toRealPath()),FolderSettings.files(src));
  }
 }
