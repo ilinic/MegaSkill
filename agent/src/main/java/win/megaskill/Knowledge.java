@@ -81,7 +81,10 @@ final class Knowledge implements AutoCloseable {
   manager=new SearcherManager(writer,new SearcherFactory());
   analysis=new AnalysisWorker(history,folders,home);
   TemporalIndex historical=null;
-  try{historical=new TemporalIndex(home,this.root,history,embeddings,queryAnalyzer,()->scanning||lastScan==0,()->folders.get().sources().stream().map(FolderSettings.Source::id).toList());}
+  try{historical=new TemporalIndex(home,this.root,history,embeddings,queryAnalyzer,
+      ()->indexQueue.hasUrgent()||embeddings.waitingForeground()>0||embeddings.underResourcePressure(),
+      ()->scanning||lastScan==0,
+      ()->folders.get().sources().stream().map(FolderSettings.Source::id).toList());}
   catch(Exception e){System.err.println("Historical index unavailable ("+e.getClass().getSimpleName()+"); exact history search remains available");}
   temporal=historical;
   startWatcher();
@@ -738,6 +741,7 @@ final class Knowledge implements AutoCloseable {
     int k=num(a,"top_k",10,1,20);float[] vector=queryVector(query);
     Object result=null;
     if(temporal!=null)try{result=temporal.search(s,query,at,vector,k);}catch(Exception e){System.err.println("Historical index query fallback ("+e.getClass().getSimpleName()+")");}
+    else PerfLog.event("temporal.retrieval",0,0,0,0,0,"exact_fallback");
     yield result!=null?result:HistorySearch.search(history,embeddings,s,query,at,vector,k);
    }
    case "restore_version","write_document","delete_document"->{

@@ -19,13 +19,16 @@ import org.apache.lucene.store.*;
  * remains authoritative. Incomplete scopes use exact HistorySearch.
  */
 final class TemporalIndex implements AutoCloseable {
+    private static final class YieldException extends RuntimeException {}
+
     private final History history;
     private final Embedder model;
     private final Analyzer indexAnalyzer=new StandardAnalyzer(),queryAnalyzer;
     private final Directory dir;
     private final IndexWriter writer;
     private final SearcherManager manager;
-    private final BooleanSupplier liveBusy;
+    private final BooleanSupplier urgentLiveBusy;
+    private final BooleanSupplier backgroundScanning;
     private final Supplier<List<String>> activeFolders;
     private final Object publication=new Object();
     private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r->{
@@ -34,10 +37,21 @@ final class TemporalIndex implements AutoCloseable {
     private volatile boolean closing;
     private volatile String status="Pending";
     private volatile long retryAt;
+    private long lastCooperativeAt;
+    private long lastDepthSampleAt;
+    private long completedTotal;
+    private long ackedTotal;
 
     TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
-                  BooleanSupplier liveBusy,Supplier<List<String>> activeFolders)throws Exception{
-        history=h;this.model=model;this.queryAnalyzer=queryAnalyzer;this.liveBusy=liveBusy;this.activeFolders=activeFolders;
+                  BooleanSupplier urgentLiveBusy,Supplier<List<String>> activeFolders)throws Exception{
+        this(home,root,h,model,queryAnalyzer,urgentLiveBusy,()->false,activeFolders);
+    }
+
+    TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
+                  BooleanSupplier urgentLiveBusy,BooleanSupplier backgroundScanning,
+                  Supplier<List<String>> activeFolders)throws Exception{
+        history=h;this.model=model;this.queryAnalyzer=queryAnalyzer;
+        this.urgentLiveBusy=urgentLiveBusy;this.backgroundScanning=backgroundScanning;this.activeFolders=activeFolders;
         Path path=Files.createDirectories(home.resolve("temporal-index").resolve(Filesafe.sha(root.toString()+"|"+History.MODEL+"|interval-v1")));
         dir=FSDirectory.open(path);
         boolean rebuild=!DirectoryReader.indexExists(dir);
@@ -46,43 +60,98 @@ final class TemporalIndex implements AutoCloseable {
             if(rebuild){TemporalStore.rebuild(history);writer.commit();}
             manager=new SearcherManager(writer,new SearcherFactory());
         }catch(Exception e){writer.close();dir.close();indexAnalyzer.close();throw e;}
-        worker.scheduleWithFixedDelay(this::sync,2,1,TimeUnit.SECONDS);
+        worker.scheduleWithFixedDelay(this::sync,1,1,TimeUnit.SECONDS);
     }
+
     String status(){return status;}
     boolean ready(String skill)throws SQLException{
         long wait=PerfLog.now();synchronized(publication){try(var span=PerfLog.lockSpan("temporal.publication.lock",wait)){return TemporalStore.ready(history,skill);}}
     }
     private void check(){if(closing)throw new CancellationException();}
-    private void sync(){
+
+    private String deferReason(){
+        if(model.waitingForeground()>0)return "foreground_waiting";
+        if(model.underResourcePressure())return "resource_pressure";
+        return "urgent_live_busy";
+    }
+
+    void sync(){
         if(closing)return;
-        if(liveBusy.getAsBoolean()){PerfLog.event("temporal.deferred",0,0,1,0,0,"live_index_busy");return;}
-        if(System.currentTimeMillis()<retryAt){PerfLog.event("temporal.deferred",0,0,1,0,0,"retry_backoff");return;}
+        if(urgentLiveBusy.getAsBoolean()){
+            PerfLog.event("temporal.deferred",0,0,1,0,0,deferReason());
+            return;
+        }
+        long nowMs=System.currentTimeMillis();
+        if(nowMs<retryAt){
+            PerfLog.event("temporal.deferred",0,0,1,0,0,"retry_backoff");
+            return;
+        }
+        boolean liveScanning=backgroundScanning.getAsBoolean();
+        if(liveScanning&&nowMs-lastCooperativeAt<2_000L)return;
+        if(liveScanning)lastCooperativeAt=nowMs;
+
+        int maxJobs=liveScanning?4:32;
+        long budgetNs=liveScanning?500_000_000L:2_000_000_000L;
+
         try(var trace=PerfLog.background("index.temporal","");var batch=PerfLog.span("temporal.batch");var watch=PerfLog.watch("temporal.batch")){
-            var jobs=TemporalStore.jobs(history,activeFolders.get(),32);
-            PerfLog.event("temporal.jobs",0,0,jobs.size(),0,0,jobs.size()==32?"batch_limit":"fetched");
-            if(jobs.isEmpty()){status="Up to date";return;}
-            status="Indexing";
+            var jobs=TemporalStore.jobs(history,activeFolders.get(),maxJobs);
+            PerfLog.event("temporal.jobs",0,0,jobs.size(),0,0,jobs.size()==maxJobs?"batch_limit":"fetched");
+            if(nowMs-lastDepthSampleAt>=30_000L){
+                lastDepthSampleAt=nowMs;
+                long depth=TemporalStore.queueCount(history);
+                PerfLog.event("temporal.queue.depth",0,0,depth,completedTotal,ackedTotal,status);
+            }
+            if(jobs.isEmpty()){
+                status=liveScanning?"Catching up":"Up to date";
+                return;
+            }
+            status=liveScanning?"Catching up":"Indexing";
             List<TemporalStore.Job> completed=new ArrayList<>();
             long start=System.nanoTime();
-            for(var job:jobs){
-                check();if(liveBusy.getAsBoolean())break;
-                List<Document> docs;try(var file=PerfLog.file(PerfLog.target(Long.toString(job.document())));var span=PerfLog.span("temporal.document");var operation=PerfLog.watch("temporal.document")){docs=build(job);span.count(docs.size());}
-                Term key=new Term("document",Long.toString(job.document()));
-                if(docs.isEmpty())writer.deleteDocuments(key);else writer.updateDocuments(key,docs);
-                completed.add(job);
-                if(System.nanoTime()-start>2_000_000_000L)break;
+            boolean yielded=false;
+            try{
+                for(var job:jobs){
+                    check();
+                    if(urgentLiveBusy.getAsBoolean()){yielded=true;break;}
+                    List<Document> docs;
+                    try(var file=PerfLog.file(PerfLog.target(Long.toString(job.document())));var span=PerfLog.span("temporal.document");var operation=PerfLog.watch("temporal.document")){
+                        docs=build(job,liveScanning);
+                        span.count(docs.size());
+                    }
+                    Term key=new Term("document",Long.toString(job.document()));
+                    if(docs.isEmpty())writer.deleteDocuments(key);else writer.updateDocuments(key,docs);
+                    completed.add(job);
+                    if(System.nanoTime()-start>budgetNs)break;
+                }
+            }catch(YieldException y){
+                yielded=true;
             }
+            if(yielded)PerfLog.event("temporal.deferred",0,0,1,0,0,deferReason());
             batch.count(completed.size());
-            if(!completed.isEmpty()){long wait=PerfLog.now();synchronized(publication){try(var lock=PerfLog.lockSpan("temporal.publication.lock",wait)){
-                try(var span=PerfLog.span("temporal.lucene.commit")){writer.commit();}try(var span=PerfLog.span("temporal.lucene.refresh")){manager.maybeRefreshBlocking();}
-                // Commit before acknowledging: an interrupted publication is safe to replay.
-                TemporalStore.acknowledge(history,completed);
-            }}}
+            if(!completed.isEmpty()){
+                long wait=PerfLog.now();
+                synchronized(publication){try(var lock=PerfLog.lockSpan("temporal.publication.lock",wait)){
+                    try(var span=PerfLog.span("temporal.lucene.commit")){writer.commit();}
+                    try(var span=PerfLog.span("temporal.lucene.refresh")){manager.maybeRefreshBlocking();}
+                    // Commit before acknowledging: an interrupted publication is safe to replay.
+                    TemporalStore.acknowledge(history,completed);
+                }}
+                completedTotal+=completed.size();
+                ackedTotal+=completed.size();
+                PerfLog.event("temporal.ack",0,0,completed.size(),0,0,liveScanning?"cooperative":"idle");
+            }
         }catch(CancellationException e){/* shutdown */}
-        catch(Exception e){PerfLog.sqlFailure(e);PerfLog.event("temporal.failure",0,0,0,0,0,e.getClass().getSimpleName());status="Retry pending";retryAt=System.currentTimeMillis()+30_000;System.err.println("Historical index retry ("+e.getClass().getSimpleName()+")");}
+        catch(Exception e){
+            PerfLog.sqlFailure(e);
+            PerfLog.event("temporal.failure",0,0,0,0,0,e.getClass().getSimpleName());
+            status="Retry pending";
+            retryAt=System.currentTimeMillis()+30_000;
+            System.err.println("Historical index retry ("+e.getClass().getSimpleName()+")");
+        }
     }
+
     private static void range(Document d,long from,long through){d.add(new LongRange("valid",new long[]{from},new long[]{through}));}
-    private List<Document> build(TemporalStore.Job job)throws Exception{
+    private List<Document> build(TemporalStore.Job job,boolean yieldable)throws Exception{
         List<Document> docs=new ArrayList<>();
         List<History.EmbeddingInput> window=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
         List<Document> pending=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
@@ -116,7 +185,10 @@ final class TemporalIndex implements AutoCloseable {
                     doc.add(new StoredField("chunk_id",id));
                     doc.add(new TextField("text",body,Field.Store.NO));
                     pending.add(doc);window.add(new History.EmbeddingInput(id,body,bytes));
-                    if(window.size()==AdaptiveBatch.MAX_ITEMS){attachVectors(cache,window,pending);window.clear();pending.clear();}
+                    if(window.size()==AdaptiveBatch.MAX_ITEMS){
+                        if(yieldable&&urgentLiveBusy.getAsBoolean())throw new YieldException();
+                        attachVectors(cache,window,pending);window.clear();pending.clear();
+                    }
                     from=start;to=stop;
                 }else if(doc!=null){
                     if(to==Long.MAX_VALUE||start<=to+1)to=Math.max(to,stop);
@@ -124,19 +196,27 @@ final class TemporalIndex implements AutoCloseable {
                 }
             }
             if(doc!=null){range(doc,from,to);docs.add(doc);}
-            if(!window.isEmpty())attachVectors(cache,window,pending);
+            if(!window.isEmpty()){
+                if(yieldable&&urgentLiveBusy.getAsBoolean())throw new YieldException();
+                attachVectors(cache,window,pending);
+            }
         }
         return docs;
     }
+
     private void attachVectors(Connection cache,List<History.EmbeddingInput> window,List<Document> docs)throws Exception{
         var vectors=History.cachedBatch(cache,window,model,()->closing);
         for(int i=0;i<docs.size();i++)docs.get(i).add(new KnnFloatVectorField("vector",vectors.get(i),VectorSimilarityFunction.DOT_PRODUCT));
     }
+
     /** Returns null while the scope is dirty. No incomplete results are advertised as authoritative. */
     Object search(String skill,String text,long at,float[] vector,int k)throws Exception{try(var span=PerfLog.span("temporal.search");var watch=PerfLog.watch("temporal.search")){
         IndexSearcher s;
         long wait=PerfLog.now();synchronized(publication){try(var lock=PerfLog.lockSpan("temporal.publication.lock",wait)){
-            if(closing||!TemporalStore.ready(history,skill))return null;
+            if(closing||!TemporalStore.ready(history,skill)){
+                PerfLog.event("temporal.retrieval",0,0,0,0,0,"exact_fallback");
+                return null;
+            }
             s=manager.acquire();
         }}
         try{
@@ -167,7 +247,7 @@ final class TemporalIndex implements AutoCloseable {
                 WHERE d.id=? AND d.skill=? AND vc.chunk=? AND v.deleted=0 ORDER BY vc.pos LIMIT 1
                 """)){
                 c.setAutoCommit(false);
-                for(var hit:ranks.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).toList()){
+                for(var hit:ranks.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).limit(k).toList()){
                     Document d=s.storedFields().document(hit.getKey());
                     p.setLong(1,at);p.setLong(2,d.getField("document_id").numericValue().longValue());p.setString(3,skill);
                     p.setLong(4,d.getField("chunk_id").numericValue().longValue());
@@ -181,9 +261,11 @@ final class TemporalIndex implements AutoCloseable {
                 }
                 c.commit();
             }
+            PerfLog.event("temporal.retrieval",0,0,results.size(),0,0,"temporal_ann");
             return Map.of("skill",skill,"at",History.instant(at),"results",results,"retrieval_mode","temporal_ann","approximate",true);
         }finally{manager.release(s);}
     }}
+
     @Override public void close()throws Exception{
         closing=true;worker.shutdown();
         if(!worker.awaitTermination(30,TimeUnit.SECONDS))throw new IllegalStateException("Historical index worker still stopping");

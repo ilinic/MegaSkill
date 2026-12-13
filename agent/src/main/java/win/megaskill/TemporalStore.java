@@ -39,11 +39,16 @@ final class TemporalStore {
         if(!active.isEmpty())where+=" OR skill IN ("+String.join(",",Collections.nCopies(active.size(),"?"))+")";
         List<Object> args=new ArrayList<>(active);args.add(limit);
         List<Job> jobs=new ArrayList<>();
-        try(var c=h.open();var p=History.sql(c,"SELECT document,skill,generation FROM temporal_dirty WHERE "+where+" ORDER BY document LIMIT ?",args.toArray());var r=p.executeQuery()){
+        try(var c=h.open();var p=History.sql(c,"SELECT document,skill,generation FROM temporal_dirty WHERE "+where+" ORDER BY CASE WHEN skill NOT LIKE 'folder-%' THEN 0 ELSE 1 END, document LIMIT ?",args.toArray());var r=p.executeQuery()){
             while(r.next())jobs.add(new Job(r.getLong(1),r.getString(2),r.getLong(3)));
         }
         return jobs;
     }catch(SQLException e){PerfLog.sqlFailure(e);throw e;}}
+    static long queueCount(History h)throws SQLException{
+        try(var c=h.open();var p=c.createStatement();var r=p.executeQuery("SELECT count(*) FROM temporal_dirty")){
+            return r.next()?r.getLong(1):0L;
+        }catch(SQLException e){PerfLog.sqlFailure(e);throw e;}
+    }
     static boolean ready(History h,String skill)throws SQLException{try(var span=PerfLog.span("temporal.queue.ready")){
         try(var c=h.open();var p=History.sql(c,"SELECT 1 FROM temporal_dirty WHERE skill=? LIMIT 1",skill);var r=p.executeQuery()){return !r.next();}
     }catch(SQLException e){PerfLog.sqlFailure(e);throw e;}}
