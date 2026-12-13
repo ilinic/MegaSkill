@@ -82,6 +82,6 @@ final class HistorySearch {
             .limit(k).map(h->Map.of("path",h.path,"revision",h.key.revision,"version",h.version,
                 "observed_at",History.instant(h.observed),"offset",h.key.offset,"text",h.text,
                 "rrf_score",scores.get(h.key),"matched_by",matches.get(h.key))).toList();
-        return Map.of("skill",skill,"at",History.instant(at),"results",results);
+        return Map.of("skill",skill,"at",History.instant(at),"results",results,"retrieval_mode","exact_history","approximate",false);
     }
 }

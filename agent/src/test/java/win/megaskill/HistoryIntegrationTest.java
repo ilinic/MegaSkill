@@ -129,4 +129,31 @@ class HistoryIntegrationTest {
             assertTrue(call(k,"get_history",file()).at("/items/0/deleted").asBoolean());
         }
     }
+    @Test void temporalIndexReturnsExactRevisionAndHonorsDeletion()throws Exception{
+        Path home=Path.of(System.getProperty("megaskill.test.home",temp.resolve("home").toString()));
+        Path root=temp.resolve("docs"),lab=Files.createDirectories(root.resolve("lab"));
+        Files.writeString(lab.resolve("SKILL.md"),"Laboratory");
+        Files.writeString(lab.resolve("data.md"),"Original chlorophyll hypothesis.");
+        try(Knowledge k=new Knowledge(root,home)){
+            scan(k);
+            assertNotNull(k.temporal);
+            var first=call(k,"get_history",file()).at("/items/0");
+            var next=call(k,"write_document",file().put("mode","replace").put("text","New lunar hypothesis.")
+                .put("expected_version",first.path("version").asText()));
+            scan(k);
+            var deleted=call(k,"delete_document",file().put("expected_version",next.path("version").asText()));
+            scan(k);
+            long deadline=System.currentTimeMillis()+30000;
+            while(!k.temporal.ready("lab")&&System.currentTimeMillis()<deadline)Thread.sleep(100);
+            assertTrue(k.temporal.ready("lab"),k.temporal.status());
+            var q=Main.JSON.createObjectNode().put("skill","lab").put("query","chlorophyll").put("at",first.path("observed_at").asText());
+            var result=call(k,"search_at_date",q);
+            assertEquals("temporal_ann",result.path("retrieval_mode").asText());
+            assertEquals(first.path("revision").asInt(),result.at("/results/0/revision").asInt());
+            assertEquals("data.md",result.at("/results/0/path").asText());
+            var newer=call(k,"search_at_date",q.deepCopy().put("query","lunar").put("at",next.path("observed_at").asText()));
+            assertEquals(next.path("revision").asInt(),newer.at("/results/0/revision").asInt());
+            assertFalse(call(k,"search_at_date",q.deepCopy().put("at",deleted.path("observed_at").asText())).toString().contains("data.md"));
+        }
+    }
 }

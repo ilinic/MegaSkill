@@ -1,0 +1,181 @@
+package win.megaskill;
+
+import java.nio.file.*;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.*;
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.*;
+import org.apache.lucene.index.*;
+import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.*;
+import org.apache.lucene.store.*;
+
+/**
+ * Rebuildable historical index. Each distinct document/chunk pair gets one vector,
+ * with a union of validity intervals, not one copy per revision. The durable history
+ * remains authoritative. Incomplete scopes use exact HistorySearch.
+ */
+final class TemporalIndex implements AutoCloseable {
+    private final History history;
+    private final Embedder model;
+    private final Analyzer indexAnalyzer=new StandardAnalyzer(),queryAnalyzer;
+    private final Directory dir;
+    private final IndexWriter writer;
+    private final SearcherManager manager;
+    private final BooleanSupplier liveBusy;
+    private final Supplier<List<String>> activeFolders;
+    private final Object publication=new Object();
+    private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r->{
+        Thread t=new Thread(r,"megaskill-temporal");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;
+    });
+    private volatile boolean closing;
+    private volatile String status="Pending";
+    private volatile long retryAt;
+
+    TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
+                  BooleanSupplier liveBusy,Supplier<List<String>> activeFolders)throws Exception{
+        history=h;this.model=model;this.queryAnalyzer=queryAnalyzer;this.liveBusy=liveBusy;this.activeFolders=activeFolders;
+        Path path=Files.createDirectories(home.resolve("temporal-index").resolve(Filesafe.sha(root.toString()+"|"+History.MODEL+"|interval-v1")));
+        dir=FSDirectory.open(path);
+        boolean rebuild=!DirectoryReader.indexExists(dir);
+        writer=new IndexWriter(dir,new IndexWriterConfig(indexAnalyzer).setRAMBufferSizeMB(32));
+        try{
+            if(rebuild){TemporalStore.rebuild(history);writer.commit();}
+            manager=new SearcherManager(writer,new SearcherFactory());
+        }catch(Exception e){writer.close();dir.close();indexAnalyzer.close();throw e;}
+        worker.scheduleWithFixedDelay(this::sync,2,1,TimeUnit.SECONDS);
+    }
+    String status(){return status;}
+    boolean ready(String skill)throws SQLException{
+        synchronized(publication){return TemporalStore.ready(history,skill);}
+    }
+    private void check(){if(closing)throw new CancellationException();}
+    private void sync(){
+        if(closing||liveBusy.getAsBoolean()||System.currentTimeMillis()<retryAt)return;
+        try{
+            var jobs=TemporalStore.jobs(history,activeFolders.get(),32);
+            if(jobs.isEmpty()){status="Up to date";return;}
+            status="Indexing";
+            List<TemporalStore.Job> completed=new ArrayList<>();
+            long start=System.nanoTime();
+            for(var job:jobs){
+                check();if(liveBusy.getAsBoolean())break;
+                List<Document> docs=build(job);
+                Term key=new Term("document",Long.toString(job.document()));
+                if(docs.isEmpty())writer.deleteDocuments(key);else writer.updateDocuments(key,docs);
+                completed.add(job);
+                if(System.nanoTime()-start>2_000_000_000L)break;
+            }
+            if(!completed.isEmpty())synchronized(publication){
+                writer.commit();manager.maybeRefreshBlocking();
+                // Commit before acknowledging: an interrupted publication is safe to replay.
+                TemporalStore.acknowledge(history,completed);
+            }
+        }catch(CancellationException e){/* shutdown */}
+        catch(Exception e){status="Retry pending";retryAt=System.currentTimeMillis()+30_000;System.err.println("Historical index retry ("+e.getClass().getSimpleName()+")");}
+    }
+    private static void range(Document d,long from,long through){d.add(new LongRange("valid",new long[]{from},new long[]{through}));}
+    private List<Document> build(TemporalStore.Job job)throws Exception{
+        List<Document> docs=new ArrayList<>();
+        try(var c=history.open();var cache=history.open();
+            var p=History.sql(c,"""
+                WITH intervals AS (
+                  SELECT id,observed AS start,lead(observed) OVER(ORDER BY observed,id) AS next,deleted
+                  FROM versions WHERE document=?
+                )
+                SELECT vc.chunk,ch.body,i.start,coalesce(i.next-1,9223372036854775807) AS stop,e.vector
+                FROM intervals i JOIN version_chunks vc ON vc.revision=i.id AND vc.original=0
+                JOIN chunks ch ON ch.id=vc.chunk LEFT JOIN embeddings e ON e.chunk=vc.chunk AND e.model=?
+                WHERE i.deleted=0 GROUP BY vc.chunk,i.start,i.next ORDER BY vc.chunk,i.start
+                """,job.document(),History.MODEL);var r=p.executeQuery()){
+            long chunk=-1,from=0,to=-1;
+            Document doc=null;
+            while(r.next()){
+                check();
+                long id=r.getLong("chunk"),start=r.getLong("start"),stop=r.getLong("stop");
+                if(stop<start)continue;
+                if(id!=chunk){
+                    if(doc!=null){range(doc,from,to);docs.add(doc);}
+                    chunk=id;doc=null;
+                    String body=r.getString("body");
+                    if(body.isBlank())continue;
+                    byte[] bytes=r.getBytes("vector");
+                    float[] v=bytes==null?History.cached(cache,id,body,model):History.decode(bytes);
+                    doc=new Document();
+                    doc.add(new StringField("document",Long.toString(job.document()),Field.Store.NO));
+                    doc.add(new StringField("skill",job.skill(),Field.Store.NO));
+                    doc.add(new StoredField("document_id",job.document()));
+                    doc.add(new StoredField("chunk_id",id));
+                    doc.add(new TextField("text",body,Field.Store.NO));
+                    doc.add(new KnnFloatVectorField("vector",v,VectorSimilarityFunction.DOT_PRODUCT));
+                    from=start;to=stop;
+                }else if(doc!=null){
+                    if(to==Long.MAX_VALUE||start<=to+1)to=Math.max(to,stop);
+                    else{range(doc,from,to);from=start;to=stop;}
+                }
+            }
+            if(doc!=null){range(doc,from,to);docs.add(doc);}
+        }
+        return docs;
+    }
+    /** Returns null while the scope is dirty. No incomplete results are advertised as authoritative. */
+    Object search(String skill,String text,long at,float[] vector,int k)throws Exception{
+        IndexSearcher s;
+        synchronized(publication){
+            if(closing||!TemporalStore.ready(history,skill))return null;
+            s=manager.acquire();
+        }
+        try{
+            Query filter=new BooleanQuery.Builder()
+                .add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER)
+                .add(LongRange.newIntersectsQuery("valid",new long[]{at},new long[]{at}),BooleanClause.Occur.FILTER).build();
+            int n=Math.min(80,k*4);
+            TopDocs dense=s.search(new KnnFloatVectorQuery("vector",vector,n,filter),n);
+            Query terms=new QueryParser("text",queryAnalyzer).parse(QueryParser.escape(text));
+            boolean hasTerms=terms!=null&&!(terms instanceof BooleanQuery b&&b.clauses().isEmpty());
+            TopDocs sparse=hasTerms?s.search(new BooleanQuery.Builder().add(filter,BooleanClause.Occur.FILTER).add(terms,BooleanClause.Occur.MUST).build(),n)
+                :new TopDocs(new TotalHits(0,TotalHits.Relation.EQUAL_TO),new ScoreDoc[0]);
+            Map<Integer,Double> ranks=new HashMap<>();Map<Integer,List<String>> matched=new HashMap<>();
+            int j=0;
+            for(TopDocs hits:List.of(dense,sparse)){
+                String how=j++==0?"semantic":"keyword";int i=0;
+                for(ScoreDoc d:hits.scoreDocs){ranks.merge(d.doc,1.0/(60+ ++i),Double::sum);matched.computeIfAbsent(d.doc,x->new ArrayList<>()).add(how);}
+            }
+            List<Map<String,Object>> results=new ArrayList<>();
+            // Resolve exact revision and position from the authoritative time line.
+            try(var c=history.open();var p=c.prepareStatement("""
+                SELECT d.path,v.id,v.version,v.observed,vc.pos,ch.body
+                FROM documents d JOIN versions v ON v.id=(
+                  SELECT id FROM versions WHERE document=d.id AND observed<=? ORDER BY observed DESC,id DESC LIMIT 1
+                )
+                JOIN version_chunks vc ON vc.revision=v.id AND vc.original=0
+                JOIN chunks ch ON ch.id=vc.chunk
+                WHERE d.id=? AND d.skill=? AND vc.chunk=? AND v.deleted=0 ORDER BY vc.pos LIMIT 1
+                """)){
+                c.setAutoCommit(false);
+                for(var hit:ranks.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).toList()){
+                    Document d=s.storedFields().document(hit.getKey());
+                    p.setLong(1,at);p.setLong(2,d.getField("document_id").numericValue().longValue());p.setString(3,skill);
+                    p.setLong(4,d.getField("chunk_id").numericValue().longValue());
+                    try(var r=p.executeQuery()){
+                        if(!r.next())continue;
+                        results.add(Map.of("path",r.getString("path"),"version",r.getString("version"),"revision",r.getInt("id"),
+                            "observed_at",History.instant(r.getLong("observed")),"offset",r.getInt("pos"),"text",r.getString("body"),
+                            "rrf_score",hit.getValue(),"matched_by",matched.get(hit.getKey())));
+                    }
+                    if(results.size()>=k)break;
+                }
+                c.commit();
+            }
+            return Map.of("skill",skill,"at",History.instant(at),"results",results,"retrieval_mode","temporal_ann","approximate",true);
+        }finally{manager.release(s);}
+    }
+    @Override public void close()throws Exception{
+        closing=true;worker.shutdown();
+        if(!worker.awaitTermination(30,TimeUnit.SECONDS))throw new IllegalStateException("Historical index worker still stopping");
+        manager.close();writer.close();dir.close();indexAnalyzer.close();
+    }
+}

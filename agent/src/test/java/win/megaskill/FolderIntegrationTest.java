@@ -66,4 +66,38 @@ class FolderIntegrationTest {
    assertFalse(Main.JSON.valueToTree(k.callRemote("list_skills",Main.JSON.createObjectNode(),true)).toString().contains(id));
   }finally{settings=new FolderSettings(home,root);settings.save("",false);}
  }
+ @Test void changingRootPreservesDocumentHistoryAndIdentity()throws Exception{
+  Path home=Path.of(System.getProperty("megaskill.test.home",temp.resolve("home").toString()));
+  Path root=Files.createDirectories(temp.resolve("library")),parent=Files.createDirectories(temp.resolve("docs"));
+  Path child=Files.createDirectories(parent.resolve("project")),file=Files.writeString(child.resolve("idea.md"),"First hypothesis.");
+  var settings=new FolderSettings(Files.createDirectories(home),root);
+  settings.save(child.toString(),false);
+  String firstId=settings.get().sources().getFirst().id();
+  try(var k=new Knowledge(root,home)){
+   KnowledgeIntegrationTest.awaitScan(k,System.currentTimeMillis()-5000);
+   var args=Main.JSON.createObjectNode().put("skill",firstId).put("path","idea.md");
+   var first=Main.JSON.valueToTree(k.call("get_history",args,true)).at("/items/0");
+   int rev=first.path("revision").asInt();assertTrue(rev>0);
+   long edit=System.currentTimeMillis();
+   long reconcile=Main.JSON.valueToTree(k.call("get_status",Main.JSON.createObjectNode(),true)).path("last_reconcile_ms").asLong();
+   Files.writeString(file,"Second hypothesis.");
+   // External watcher must pick up ordinary edits without requesting a full scan.
+   long deadline=System.currentTimeMillis()+15000;
+   while(System.currentTimeMillis()<deadline&&Main.JSON.valueToTree(k.call("get_history",args,true)).path("items").size()<2)Thread.sleep(100);
+   assertEquals(2,Main.JSON.valueToTree(k.call("get_history",args,true)).path("items").size());
+   KnowledgeIntegrationTest.awaitScan(k,edit);
+   assertEquals(reconcile,Main.JSON.valueToTree(k.call("get_status",Main.JSON.createObjectNode(),true)).path("last_reconcile_ms").asLong());
+   long change=System.currentTimeMillis();k.saveSettings(parent.toString(),false);
+   String parentId=k.folders.get().sources().getFirst().id();KnowledgeIntegrationTest.awaitScan(k,change);
+   var moved=args.deepCopy().put("skill",parentId).put("path","project/idea.md");
+   var history=Main.JSON.valueToTree(k.call("get_history",moved,true));
+   assertEquals(2,history.path("items").size());
+   assertEquals(rev,history.at("/items/1/revision").asInt());
+   assertEquals(1,Main.JSON.valueToTree(k.call("list_documents",Main.JSON.createObjectNode().put("skill",parentId),true)).path("total").asInt());
+   assertThrows(IllegalArgumentException.class,()->k.call("get_history",args,true));
+   change=System.currentTimeMillis();k.saveSettings(child.toString(),false);KnowledgeIntegrationTest.awaitScan(k,change);
+   assertEquals(rev,Main.JSON.valueToTree(k.call("get_history",args,true)).at("/items/1/revision").asInt());
+   assertEquals(2,Main.JSON.valueToTree(k.call("get_history",args,true)).path("items").size());
+  }finally{settings=new FolderSettings(home,root);settings.save("",false);}
+ }
 }

@@ -31,6 +31,15 @@ final class Catalog {
                     ON CONFLICT(skill,path) DO UPDATE SET revision=excluded.revision;
                 END
                 """);
+            s.execute("""
+                CREATE TRIGGER IF NOT EXISTS catalog_move AFTER UPDATE OF skill,path ON documents BEGIN
+                  DELETE FROM live_catalog WHERE document=new.id;
+                  INSERT INTO live_catalog(skill,path,document,revision)
+                    SELECT new.skill,new.path,new.id,v.id FROM versions v WHERE v.id=(
+                      SELECT id FROM versions WHERE document=new.id ORDER BY observed DESC,id DESC LIMIT 1
+                    ) AND v.deleted=0;
+                END
+                """);
             boolean migrated;
             try(ResultSet rs=s.executeQuery("SELECT 1 FROM catalog_meta WHERE version=1")){migrated=rs.next();}
             if(!migrated){

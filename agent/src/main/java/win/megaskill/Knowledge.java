@@ -24,6 +24,7 @@ final class Knowledge implements AutoCloseable {
  final History history;
  final FolderSettings folders;
  final AnalysisWorker analysis;
+ final TemporalIndex temporal;
  final Path root;final Embedder embeddings;
  final StandardAnalyzer analyzer=new StandardAnalyzer();
  // Query-side only: drop English/Russian function words so BM25 does not reward "the", "of", "как".
@@ -60,10 +61,15 @@ final class Knowledge implements AutoCloseable {
   folders=new FolderSettings(home,this.root);
   embeddings=new Embedder(home);
   history=new History(home,this.root,embeddings::tokens);
+  history.registerSources(folders.get().sources());
   Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v2"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
   analysis=new AnalysisWorker(history,folders,home);
+  TemporalIndex historical=null;
+  try{historical=new TemporalIndex(home,this.root,history,embeddings,queryAnalyzer,()->scanning||lastScan==0,()->folders.get().sources().stream().map(FolderSettings.Source::id).toList());}
+  catch(Exception e){System.err.println("Historical index unavailable ("+e.getClass().getSimpleName()+"); exact history search remains available");}
+  temporal=historical;
   startWatcher();
   worker.scheduleWithFixedDelay(()->{if(System.currentTimeMillis()-lastReconcile>=(watchCoverage?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS))scanSafely();},0,UNWATCHED_SCAN_MS,TimeUnit.MILLISECONDS);
  }
@@ -185,7 +191,7 @@ final class Knowledge implements AutoCloseable {
  private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())&&!s.excludes(p)).findFirst().orElse(null);}
  private String relative(Path p){var s=external(p);return s==null?root.relativize(p).toString().replace(File.separatorChar,'/'):s.id()+"/"+s.path().relativize(p).toString().replace(File.separatorChar,'/');}
  void saveSettings(String paths,boolean model)throws Exception{
-  var before=folders.get().sources();synchronized(mutations){folders.save(paths,model);}analysis.settingsChanged();
+  var before=folders.get().sources();synchronized(mutations){folders.save(paths,model);history.registerSources(folders.get().sources());}analysis.settingsChanged();
   if(!before.equals(folders.get().sources())){startWatcher();requestScan(true);}
  }
  private Path skillRoot(String s)throws IOException{var x=folders.get().get(s);if(x!=null)return x.path();if(s.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("FOLDER_NOT_CONNECTED");return Filesafe.resolve(root,Filesafe.skill(s));}
@@ -275,6 +281,12 @@ final class Knowledge implements AutoCloseable {
   String hash;try(var span=PerfLog.span("index.hash")){hash=Filesafe.sha(p);span.count(size);}
   String path=inSkill(id,skill);
   History.Head head=history.head(skill,path);
+  if(head==null&&skill.startsWith(FolderSettings.PREFIX))synchronized(mutations){
+   if(visible(p)&&relative(p).equals(id)){
+    var active=folders.get().sources().stream().map(FolderSettings.Source::id).collect(Collectors.toSet());
+    if(history.adoptExternal(skill,path,p,active))head=history.head(skill,path);
+   }
+  }
   if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id))){
    if(statCurrent)return false;
    long wait=PerfLog.now();
@@ -410,7 +422,7 @@ final class Knowledge implements AutoCloseable {
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -452,7 +464,10 @@ final class Knowledge implements AutoCloseable {
    case "search_at_date"->{
     long at=History.cutoff(a);
     String query=arg(a,"query");
-    yield HistorySearch.search(history,embeddings,s,query,at,queryVector(query),num(a,"top_k",10,1,20));
+    int k=num(a,"top_k",10,1,20);float[] vector=queryVector(query);
+    Object result=null;
+    if(temporal!=null)try{result=temporal.search(s,query,at,vector,k);}catch(Exception e){System.err.println("Historical index query fallback ("+e.getClass().getSimpleName()+")");}
+    yield result!=null?result:HistorySearch.search(history,embeddings,s,query,at,vector,k);
    }
    case "restore_version","write_document","delete_document"->{
     if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
@@ -511,5 +526,5 @@ final class Knowledge implements AutoCloseable {
    }
   }finally{manager.release(s);}
  }
- public void close()throws Exception{closing=true;analysis.close();WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}history.close();manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
+ public void close()throws Exception{closing=true;analysis.close();WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}if(temporal!=null)temporal.close();history.close();manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
 }

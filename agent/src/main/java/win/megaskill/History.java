@@ -14,6 +14,7 @@ import java.util.function.ToIntFunction;
 final class History implements AutoCloseable {
     private final String url;
     private final Connection writer;
+    private final ExternalIdentity externalIdentity;
     private final ToIntFunction<String> tokens;
     static final String MODEL = Embedder.REV + ":passage:mean-l2-v1:" + Embedder.DIM;
 
@@ -62,7 +63,7 @@ final class History implements AutoCloseable {
             st.execute("CREATE TABLE IF NOT EXISTS analysis_candidates(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), idea TEXT NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
             st.execute("CREATE TABLE IF NOT EXISTS analysis_retry(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
         } catch(Exception e) { writer.close(); throw e; }
-        try{Catalog.init(writer);}catch(Exception e){writer.close();throw e;}
+        try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);}catch(Exception e){writer.close();throw e;}
     }
 
     Connection open() throws SQLException {
@@ -108,6 +109,8 @@ final class History implements AutoCloseable {
         }
     }
     synchronized Head head(String skill,String path) throws SQLException { return head(writer,skill,path); }
+    synchronized void registerSources(List<FolderSettings.Source> sources)throws SQLException{externalIdentity.register(sources);}
+    synchronized boolean adoptExternal(String skill,String path,Path absolute,Set<String> active)throws SQLException{return externalIdentity.adopt(skill,path,absolute,active);}
 
     record Source(long id,String skill,String path) {}
     synchronized List<Source> liveAfter(long after) throws SQLException {
@@ -326,21 +329,25 @@ final class History implements AutoCloseable {
         };
         try(var c=open(); var p=sql(c,"""
             WITH scoped AS (
-              SELECT *,max(id) OVER (PARTITION BY idea) latest,
-                     max(CASE WHEN status='verified' THEN observed END) OVER (PARTITION BY idea ORDER BY id) verified
-              FROM knowledge_events
-              WHERE skill=? AND observed<=? AND (? IS NULL OR idea=?)
+              SELECT *,max(id) OVER (PARTITION BY skill,idea) latest,
+                     max(CASE WHEN status='verified' THEN observed END) OVER (PARTITION BY skill,idea ORDER BY id) verified
+              FROM knowledge_events e0
+              WHERE (skill=? OR (? LIKE 'folder-%' AND EXISTS(
+                SELECT 1 FROM versions v0 JOIN documents d0 ON d0.id=v0.document
+                WHERE v0.id=e0.revision AND d0.skill=?
+              ))) AND observed<=? AND (? IS NULL OR idea=?)
             )
             SELECT e.*,d.path FROM scoped e LEFT JOIN versions v ON e.revision=v.id
             LEFT JOIN documents d ON d.id=v.document
             WHERE (? IS NULL OR e.status=?) AND (? IS NULL OR instr(e.note,?)>0 OR instr(e.idea,?)>0)
-            """+filter+" ORDER BY e.id DESC LIMIT ? OFFSET ?",skill,cutoff(a),
+            """+filter+" ORDER BY e.id DESC LIMIT ? OFFSET ?",skill,skill,skill,cutoff(a),
             a.path("idea").asText(null),a.path("idea").asText(null),a.path("status").asText(null),a.path("status").asText(null),
             a.path("query").asText(null),a.path("query").asText(null),a.path("query").asText(null),limit+1,offset);
             var r=p.executeQuery()){
             while(r.next()) {
                 Map<String,Object> row=new LinkedHashMap<>();
                 for(String field:List.of("idea","status","note","author","version","previous")) row.put(field,r.getString(field));
+                if(!skill.equals(r.getString("skill")))row.put("original_skill",r.getString("skill"));
                 row.put("observed_at",instant(r.getLong("observed")));
                 if(r.getObject("verified")!=null) row.put("last_verified_at",instant(r.getLong("verified")));
                 row.put("latest",r.getInt("id")==r.getInt("latest"));
