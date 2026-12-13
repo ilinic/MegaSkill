@@ -13,3 +13,6 @@ In the MegaSkill tray window, paste one absolute folder path per line (Windows C
 Tests: `mvn -B -f agent/pom.xml test`; real embedding integration tests: add `-Dmegaskill.integration=true`. CI runs tests, not packaging. The existing setup.bat remains the local update/build/start entry point.
 
 The account window displays a fixed password mask when a saved credential exists. The actual credential is not loaded into the editable field. Connect with the untouched mask reconnects using the saved credential; select all and paste to replace it.
+
+## Troubleshooting indexing errors
+`Connected folder indexing error` intentionally hides connected-folder identifiers from remote MCP status. The local `agent.log` now retains the specific source ID, exception class, first stack location, nested cause classes and SQL diagnostic codes when available. Cached failures retain their original exception class and are retried by a full reconciliation. Do not publish local logs without reviewing private paths. No automatic deletion or reset is needed to investigate an indexing error.

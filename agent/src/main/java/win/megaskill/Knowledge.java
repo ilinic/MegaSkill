@@ -183,7 +183,7 @@ final class Knowledge implements AutoCloseable {
    if(pending[0]>0)synchronized(mutations){commitIndex();refreshIndex();}
    lastScan=System.currentTimeMillis();span.count(paths.size());
   }catch(CancellationException e){/* closing */}
-  catch(Exception e){error("Incremental scan failed: "+e.getClass().getSimpleName());queueReconcile();}
+  catch(Exception e){error("Incremental scan failed: "+e.getClass().getSimpleName(),e);queueReconcile();}
   finally{scanning=false;}
  }
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
@@ -218,10 +218,27 @@ final class Knowledge implements AutoCloseable {
  void requestScan(boolean full){if(full)fullRequested=true;if(closing||!queued.compareAndSet(false,true))return;try{worker.execute(()->{queued.set(false);scanSafely();});}catch(RejectedExecutionException e){queued.set(false);}}
  private void scanSafely(){scanning=true;errors=0;lastError="";
   long started=System.currentTimeMillis();boolean full=fullRequested||started-lastFullScan>=FULL_SCAN_MS;fullRequested=false;
-  try(var trace=PerfLog.background(full?"index.full":"index.fast","");var span=PerfLog.span("index.scan")){scan(full);if(!closing){lastScan=System.currentTimeMillis();lastReconcile=lastScan;if(full)lastFullScan=started;}span.count(errors);}catch(CancellationException e){/* shutting down */}catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName());}
+  try(var trace=PerfLog.background(full?"index.full":"index.fast","");var span=PerfLog.span("index.scan")){scan(full);if(!closing){lastScan=System.currentTimeMillis();lastReconcile=lastScan;if(full)lastFullScan=started;}span.count(errors);}catch(CancellationException e){/* shutting down */}catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName(),e);}
   finally{scanning=false;}
  }
- private void error(String msg){errors++;lastError=msg.startsWith("Index error: folder-")?"Connected folder indexing error":msg;System.err.println(lastError);}
+ // Connected-folder paths and failure details must not cross the remote MCP boundary.
+ static String publicIndexError(String msg){return msg.startsWith("Index error: folder-")?"Connected folder indexing error":msg;}
+ private void error(String msg){error(msg,null);}
+ private void error(String msg,Exception cause){
+  errors++;lastError=publicIndexError(msg);
+  // agent.log is local only. Preserve the file ID and diagnostic class locally,
+  // but don't dump arbitrary parser messages or extracted document content.
+  System.err.println(msg);
+  if(cause!=null){
+   Throwable c=cause;
+   for(int depth=0;c!=null&&depth<5;depth++,c=c.getCause()){
+    var frames=c.getStackTrace();String location=frames.length==0?"":(" at "+frames[0]);
+    String detail=c instanceof java.sql.SQLException sql?" SQLState="+sql.getSQLState()+" vendorCode="+sql.getErrorCode():"";
+    if(c instanceof IllegalArgumentException&&Set.of("Document too large","Document too large; split it","Individual document exceeds 128 MiB safety limit; split it","Extracted text too large; split document","Unsupported file type").contains(java.util.Objects.toString(c.getMessage(),"")))detail+=" "+c.getMessage();
+    System.err.println("  Index cause: "+c.getClass().getName()+location+detail);
+   }
+  }
+ }
  private void scanFile(Path p,FolderSettings.Source source,boolean full,int[] pending)throws Exception{
     if(closing)throw new CancellationException();
     if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p)||!visible(p))return;
@@ -229,12 +246,12 @@ final class Knowledge implements AutoCloseable {
     try{Filesafe.skill(s);if(source==null&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))return;if(source!=null&&!s.equals(source.id()))return;}catch(Exception e){return;}
     long size,mtime;Document st;
     try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);}
-    catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")");return;}
+    catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return;}
     boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
     if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return;}
     try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file")){span.count(size);if(index(p,id,s,size,mtime,same&&st.get("error")==null))pending[0]++;}
     catch(CancellationException e){throw e;}
-    catch(Exception e){String why=e.getClass().getSimpleName();error("Index error: "+id+" ("+why+")");{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}pending[0]++;}
+    catch(Exception e){String why=e.getClass().getSimpleName();error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}pending[0]++;}
     if(pending[0]>=COMMIT_EVERY){{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}}pending[0]=0;}
 
  }
