@@ -26,6 +26,8 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 
 ### Key capabilities
 
+- **[Document and idea history](docs/HISTORY.md):** compare revisions, search an earlier snapshot, restore UTF-8 text as a new revision and keep an independent timeline of research decisions. History stays in a local SQLite database. Deleted documents remain accessible to authorized history readers.
+
 - **Growing knowledge library:** no artificial total-corpus quota; actual capacity depends on hardware and index limits.
 - **Hybrid retrieval:** multilingual E5 embeddings, Lucene HNSW vector search and BM25 keyword search fused with reciprocal rank fusion.
 - **Local-first:** original documents and indexes live on your computer; embeddings run on the CPU without a paid vector database or embedding API key.
@@ -95,7 +97,10 @@ Start the primary agent separately. The stdio adapter uses a private authenticat
 See [gateway deployment instructions](gateway/README.md). After deploy, sign in on the site, create a device credential, run `java -jar agent/target/megaskill.jar --pair` in a terminal, paste HTTPS origin and credential, then restart using `--serve`. Connect the same account in your MCP-capable AI client through OAuth. Authorized clients of the paired account can create, edit and delete text files in the library (with version checks). No arbitrary OS commands; credentials must stay private. One active device per account. No requirement for paid Cloudflare tier, but quotas apply.
 
 ## Tools
-list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. All returned paths are relative to the skill folder, exactly as tools accept them. Search returns path, hash, UTF-16 character offset in extracted text (not PDF page number) and `matched_by` (semantic and/or keyword). Queries longer than the 512-token model window are truncated for the semantic part. Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
+
+History tools include get_history, get_version, compare_versions, search_at_date, restore_version, get_knowledge_history and record_knowledge_event. See the [history guide](docs/HISTORY.md) for examples, backup, privacy and limitations. The first scan establishes a baseline. Earlier revisions cannot be inferred from file dates.
+
+Other tools include list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. All returned paths are relative to the skill folder, exactly as tools accept them. Search returns path, hash, UTF-16 character offset in extracted text (not PDF page number) and `matched_by` (semantic and/or keyword). Queries longer than the 512-token model window are truncated for the semantic part. Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
 
 ## Status
 Windows setup, real-model retrieval, file watching and gateway handshake were verified on the owner's PC on 11–12 December 2026. The owner also reported successful remote use from an OpenAI MCP client (see [roadmap](docs/ROADMAP.md)). Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Remaining tray interactions, remote security checks, additional client compatibility and large-library performance require further validation. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.

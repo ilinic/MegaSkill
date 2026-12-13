@@ -91,6 +91,9 @@ public final class Main {
     doc.add(new org.apache.lucene.document.KnnFloatVectorField("vector",v,org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT));w.addDocument(doc);w.commit();
     try(var r=org.apache.lucene.index.DirectoryReader.open(w)){if(new org.apache.lucene.search.IndexSearcher(r).search(new org.apache.lucene.search.KnnFloatVectorQuery("vector",v,1),1).scoreDocs.length!=1)throw new IllegalStateException("Vector search failed");}
    }
+   try(var history=new History(dir,dir.resolve("sample-library"),String::length)){
+    history.liveAfter(0);
+   }
    ai.onnxruntime.OrtEnvironment.getEnvironment();
   }finally{try(var paths=Files.walk(dir)){for(Path p:paths.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(p);}}
   System.out.println("MegaSkill self-check OK");

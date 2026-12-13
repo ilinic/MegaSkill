@@ -21,6 +21,7 @@ final class Knowledge implements AutoCloseable {
  static final int MAX_TEXT=8_000_000;
  private static final Set<String> TEXT=Set.of("md","txt","json","csv","yaml","yml","xml","html","htm","rst","log","java","py","js","ts","c","cpp","h","sql");
  private static final Set<String> BINARY=Set.of("pdf","docx","doc","pptx","xlsx","odt","rtf","epub");
+ final History history;
  final Path root;final Embedder embeddings;
  final StandardAnalyzer analyzer=new StandardAnalyzer();
  // Query-side only: drop English/Russian function words so BM25 does not reward "the", "of", "как".
@@ -50,7 +51,8 @@ final class Knowledge implements AutoCloseable {
  Knowledge(Path root,Path home)throws Exception{
   Files.createDirectories(root);this.root=root.toRealPath();
   embeddings=new Embedder(home);
-  Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v1"));Files.createDirectories(ix);
+  history=new History(home,this.root,embeddings::tokens);
+  Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v2"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
   boolean watching=startWatcher();
@@ -141,6 +143,7 @@ final class Knowledge implements AutoCloseable {
     if(pending>=COMMIT_EVERY){{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();}}}pending=0;}
    }
   }
+  reconcileHistory();
   // Paginate the source manifest in Lucene rather than holding the entire corpus in RAM.
   IndexSearcher searcher=manager.acquire();
   try{
@@ -177,24 +180,122 @@ final class Knowledge implements AutoCloseable {
  /** Returns true when the index changed. statCurrent: the stored size/mtime already match and record success. */
  private boolean index(Path p,String id,String skill,long size,long mtime,boolean statCurrent)throws Exception{
   String hash;try(var span=PerfLog.span("index.hash")){hash=Filesafe.sha(p);span.count(size);}
-  if(hash.equals(indexedHash(id))){if(statCurrent)return false;{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,skill,size,mtime,null);}}}return true;}
-  String text;try(var span=PerfLog.span("index.extract")){text=extract(p);span.count(text.length());}
-  if(!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return false;}
-  List<Document> block=new ArrayList<>();block.add(base(id,skill,hash,"source"));
-  int pos=0;
-  while(pos<text.length()){
-   if(closing)throw new CancellationException(); // abandon this file uncommitted; the next start reindexes it
-   int end=Math.min(text.length(),pos+1400);if(end<text.length()&&Character.isHighSurrogate(text.charAt(end-1)))end--;
-   while(embeddings.tokens("passage: "+text.substring(pos,end))>512){end=pos+(end-pos)*3/4;if(end<=pos)throw new IllegalStateException("Token split failed");if(Character.isHighSurrogate(text.charAt(end-1)))end--;}
-   String chunk=text.substring(pos,end);
-   if(!chunk.isBlank()){
-    Document d=base(id,skill,hash,"chunk");d.add(new TextField("text",chunk,Field.Store.YES));d.add(new StoredField("offset",pos));d.add(new KnnFloatVectorField("vector",embeddings.embed("passage: "+chunk),VectorSimilarityFunction.DOT_PRODUCT));block.add(d);
+  String path=inSkill(id,skill);
+  History.Head head=history.head(skill,path);
+  if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id))){
+   if(statCurrent)return false;
+   long wait=PerfLog.now();
+   synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
+    if(!head.equals(history.head(skill,path)))return false;
+    putStat(id,skill,size,mtime,null);
+   }}
+   return true;
+  }
+  if(head==null || !hash.equals(head.version())){
+   String text;
+   try(var span=PerfLog.span("index.extract")){text=archiveText(p);span.count(text.length());}
+   long wait=PerfLog.now();
+   synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
+    if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return false;}
+    head=capture(skill,p,hash,text,"scan","filesystem",null);
+   }}
+  }
+  List<Document> block=new ArrayList<>();
+  Document source=base(id,skill,hash,"source");
+  source.add(new StoredField("revision",head.id()));
+  block.add(source);
+  try(var db=history.open();var cache=history.open();
+      var parts=History.sql(db,"SELECT pos,chunk,body FROM version_chunks JOIN chunks ON chunk=chunks.id WHERE revision=? AND original=0 ORDER BY pos",head.id());
+      var rows=parts.executeQuery()){
+   while(rows.next()){
+    if(closing)throw new CancellationException();
+    String chunk=rows.getString("body");
+    if(chunk.isBlank())continue;
+    float[] vector=History.cached(cache,rows.getLong("chunk"),chunk,embeddings);
+    Document d=base(id,skill,hash,"chunk");
+    d.add(new TextField("text",chunk,Field.Store.YES));
+    d.add(new StoredField("offset",rows.getInt("pos")));
+    d.add(new StoredField("revision",head.id()));
+    d.add(new StoredField("observed_at",History.instant(head.time())));
+    d.add(new KnnFloatVectorField("vector",vector,VectorSimilarityFunction.DOT_PRODUCT));
+    block.add(d);
    }
-   if(end==text.length())break;pos=Math.max(pos+1,end-Math.min(180,(end-pos)/4));if(Character.isLowSurrogate(text.charAt(pos)))pos++;
   }
   // No commit per file: the scan commits in batches. A crash loses only uncommitted work, which the next scan redoes.
-  {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return false;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
+  {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return false;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
   return true;
+ }
+ // Archive exact UTF-8 (including BOM) so a restored file has the same SHA. Other formats retain extracted text only.
+ private String archiveText(Path p)throws Exception{
+  if(TEXT.contains(ext(p))){
+   if(Files.size(p)>MAX_TEXT*4L)throw new IllegalArgumentException("Document too large");
+   try{
+    String text=Files.readString(p);
+    if(text.length()>=MAX_TEXT)throw new IllegalArgumentException("Document too large");
+    return text;
+   }catch(java.nio.charset.CharacterCodingException ignored){/* use Tika for legacy encodings */}
+  }
+  return extract(p);
+ }
+ private History.Head capture(String skill,Path p,String hash,String text,String action,String author,Integer restored)throws Exception{
+  boolean restorable=TEXT.contains(ext(p))&&hash.equals(Filesafe.sha(text));
+  String searchable=text;
+  if(restorable && Set.of("html","htm").contains(ext(p))){
+   searchable=extract(p);
+   Filesafe.version(p,hash);
+  }else if(restorable && text.startsWith("\uFEFF")) searchable=text.substring(1);
+  var attrs=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+  return history.record(skill,inSkill(relative(p),skill),hash,text,attrs,action,author,restored,restorable,searchable);
+ }
+ private void beforeChange(String skill,Path p,String expected)throws Exception{
+  Filesafe.version(p,expected);
+  var head=history.head(skill,inSkill(relative(p),skill));
+  if(head!=null&&head.version().equals(expected))return;
+  String text=archiveText(p);
+  Filesafe.version(p,expected);
+  capture(skill,p,expected,text,"scan","filesystem",null);
+ }
+ private Object save(String skill,Path p,String text,boolean create,String expected,String action,String author,Integer restored)throws Exception{
+  if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported");
+  if(text.length()>=MAX_TEXT)throw new IllegalArgumentException("Document too large");
+  if(!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text))throw new IllegalArgumentException("Invalid Unicode");
+  if(!create)beforeChange(skill,p,expected);
+  Filesafe.write(p,text,create,expected);
+  try{
+   String hash=Filesafe.sha(text);
+   Filesafe.version(p,hash);
+   var v=capture(skill,p,hash,text,action,author,restored);
+   return Map.of("skill",skill,"path",inSkill(relative(p),skill),"version",hash,
+                 "revision",v.id(),"observed_at",History.instant(v.time()),"index_pending",true);
+  }finally{invalidate(p);}
+ }
+ private Object restore(String skill,Path p,JsonNode a)throws Exception{
+  String path=inSkill(relative(p),skill);
+  var target=history.revision(skill,path,a.get("revision").asInt());
+  if(!target.restorable()||target.deleted())throw new IllegalArgumentException("REVISION_NOT_RESTORABLE");
+  String expected=arg(a,"expected_version");
+  var current=history.head(skill,path);
+  if(current==null||!current.version().equals(expected)||current.id()!=a.get("expected_revision").asInt())
+   throw new IllegalArgumentException("VERSION_CONFLICT: reread history before restoring");
+  return save(skill,p,target.text(),current.deleted(),expected,"restore",a.path("author").asText("mcp"),target.id());
+ }
+ private void reconcileHistory()throws Exception{
+  // Also handles removals before first Lucene publish, or while the derived index was absent.
+  long after=0;
+  while(!closing){
+   var page=history.liveAfter(after);
+   if(page.isEmpty())return;
+   for(var row:page){
+    after=row.id();
+    Path file;
+    try{file=doc(row.skill(),row.path());}catch(IllegalArgumentException invalid){continue;}
+    if(!Files.notExists(file,LinkOption.NOFOLLOW_LINKS))continue;
+    long wait=PerfLog.now();
+    synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
+     if(Files.notExists(file,LinkOption.NOFOLLOW_LINKS))history.delete(row.skill(),row.path(),"filesystem");
+    }}
+   }
+  }
  }
  private void commitIndex()throws IOException{try(var span=PerfLog.span("lucene.commit")){writer.commit();}}
  private void refreshIndex()throws IOException{try(var span=PerfLog.span("lucene.refresh")){manager.maybeRefreshBlocking();}}
@@ -225,9 +326,15 @@ final class Knowledge implements AutoCloseable {
   String s=Filesafe.skill(arg(a,"skill"));Path sr=skillRoot(s);
   if(name.equals("create_skill")){
    if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
-   {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){Path p=doc(s,"SKILL.md");Filesafe.write(p,arg(a,"text"),true,null);invalidate(p);return Map.of("skill",s,"version",Filesafe.sha(p),"index_pending",true);}}}
+   {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){Path p=doc(s,"SKILL.md");return save(s,p,arg(a,"text"),true,null,"create",a.path("author").asText("mcp"),null);}}}
   }
-  if(!visible(doc(s,"SKILL.md")))throw new IllegalArgumentException("SKILL_NOT_FOUND");
+  if(!visible(doc(s,"SKILL.md")) || !sr.toRealPath().getFileName().toString().equals(s))
+   throw new IllegalArgumentException("SKILL_NOT_FOUND");
+  if(a.has("path")){
+   Path input=doc(s,arg(a,"path"));
+   if(Files.exists(input,LinkOption.NOFOLLOW_LINKS)&&!relative(input.toRealPath()).equals(s+"/"+arg(a,"path")))
+    throw new IllegalArgumentException("Use the exact skill and document name returned by list_documents");
+  }
   return switch(name){
    case "get_skill"->read(s,doc(s,"SKILL.md"),0,24000);
    case "list_documents"->{
@@ -236,29 +343,56 @@ final class Knowledge implements AutoCloseable {
    }
    case "read_document"->read(s,doc(s,arg(a,"path")),num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",16000,1,24000));
    case "search_knowledge"->search(s,arg(a,"query"),num(a,"top_k",10,1,20));
-   case "write_document"->{
+   case "get_history"->history.list(s,arg(a,"path"),a);
+   case "get_version"->history.get(s,arg(a,"path"),a);
+   case "compare_versions"->history.compare(s,arg(a,"path"),a);
+   case "get_knowledge_history"->history.events(s,a);
+   case "record_knowledge_event"->{
     if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
-    {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){
-     Path p=doc(s,arg(a,"path"));if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported; copy binaries locally");
-     String mode=arg(a,"mode"),text=arg(a,"text"),expected=a.path("expected_version").asText(null);
-     if(mode.equals("append")){Filesafe.version(p,expected);text=extract(p)+text;}
-     if(text.length()>=MAX_TEXT)throw new IllegalArgumentException("Document too large");
-     Filesafe.write(p,text,mode.equals("create"),expected);invalidate(p);yield Map.of("skill",s,"path",inSkill(relative(p),s),"version",Filesafe.sha(p),"index_pending",true);
-    }}}
+    yield history.addEvent(s,a);
    }
-   case "delete_document"->{
+   case "search_at_date"->{
+    long at=History.cutoff(a);
+    String query=arg(a,"query");
+    yield HistorySearch.search(history,embeddings,s,query,at,queryVector(query),num(a,"top_k",10,1,20));
+   }
+   case "restore_version","write_document","delete_document"->{
     if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
-    {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){Path p=doc(s,arg(a,"path"));if(p.getFileName().toString().equals("SKILL.md"))throw new IllegalArgumentException("Delete entire skills locally");
-     Filesafe.version(p,arg(a,"expected_version"));Files.delete(p);invalidate(p);yield Map.of("skill",s,"deleted",inSkill(relative(p),s),"index_pending",true);}}}
+    long wait=PerfLog.now();
+    synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
+     Path p=doc(s,arg(a,"path"));
+     if(name.equals("restore_version"))yield restore(s,p,a);
+     String author=a.path("author").asText("mcp"),expected=a.path("expected_version").asText(null);
+     if(name.equals("delete_document")){
+      if(p.getFileName().toString().equalsIgnoreCase("SKILL.md"))throw new IllegalArgumentException("Delete entire skills locally");
+      beforeChange(s,p,expected);
+      Filesafe.version(p,expected);
+      Files.delete(p);
+      try{
+       String path=inSkill(relative(p),s);
+       var v=history.delete(s,path,author);
+       yield Map.of("skill",s,"deleted",path,"version",v.version(),"revision",v.id(),
+                    "observed_at",History.instant(v.time()),"index_pending",true);
+      }finally{invalidate(p);}
+     }
+     String mode=arg(a,"mode"),text=arg(a,"text");
+     if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported");
+     if(mode.equals("append")){Filesafe.version(p,expected);text=archiveText(p)+text;}
+     yield save(s,p,text,mode.equals("create"),expected,mode,author,null);
+    }}
    }
    default->throw new IllegalArgumentException("Unknown tool");
   };
  }
- private Object search(String skill,String text,int k)throws Exception{
+ private float[] queryVector(String text)throws Exception{
   // Queries may be up to 4000 characters; keep the leading part that fits the 512-token model window.
   String q="query: "+text;
   while(embeddings.tokens(q)>512){int end=q.length()*3/4;if(Character.isHighSurrogate(q.charAt(end-1)))end--;q=q.substring(0,end);}
   float[] vector;try(var span=PerfLog.span("search.embedding")){vector=embeddings.embed(q);}
+  return vector;
+ }
+ private Object search(String skill,String text,int k)throws Exception{
+  float[] vector=queryVector(text);
   Query filter=new BooleanQuery.Builder().add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER).add(new TermQuery(new Term("kind","chunk")),BooleanClause.Occur.FILTER).build();
   IndexSearcher s=manager.acquire();
   try{
@@ -273,11 +407,11 @@ final class Knowledge implements AutoCloseable {
    List<Map<String,Object>> results=new ArrayList<>();
    for(var hit:rank.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).limit(k).toList()){
     Document d=s.storedFields().document(hit.getKey());
-    results.add(Map.of("path",inSkill(d.get("source"),skill),"version",d.get("version"),"offset",d.getField("offset").numericValue(),"text",d.get("text"),"rrf_score",hit.getValue(),"matched_by",matched.get(hit.getKey())));
+    results.add(Map.of("path",inSkill(d.get("source"),skill),"version",d.get("version"),"revision",d.getField("revision").numericValue(),"observed_at",d.get("observed_at"),"offset",d.getField("offset").numericValue(),"text",d.get("text"),"rrf_score",hit.getValue(),"matched_by",matched.get(hit.getKey())));
    }
    span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning,"index_errors",errors);
    }
   }finally{manager.release(s);}
  }
- public void close()throws Exception{closing=true;WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
+ public void close()throws Exception{closing=true;WatchService w=watcher;if(w!=null)try{w.close();}catch(IOException ignored){}worker.shutdown();if(!worker.awaitTermination(30,TimeUnit.SECONDS)){System.err.println("Indexing did not stop within 30 s; index left for recovery on next start");return;}history.close();manager.close();writer.close();directory.close();analyzer.close();queryAnalyzer.close();embeddings.close();}
 }

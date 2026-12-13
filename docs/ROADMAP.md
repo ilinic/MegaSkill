@@ -1,6 +1,10 @@
 # Development status and next tasks
 Updated December 11, 2026, from repository, deployment checks and a local run on the owner's Windows PC. No prior conversation required.
 
+## Local history update, December 2026
+
+Document revisions, dated hybrid search, restoration and independent idea events are implemented. See [HISTORY.md](HISTORY.md). Tested on synthetic libraries under Java 21 with real E5 inference, including rapid edits, conflict handling, restart, deletion, cache reuse, Unicode, scope checks and failed SQLite transactions. Benchmark large archives and mixed read/write workloads before tuning. File changes between external scans are not a complete audit trail.
+
 ## Verified baseline
 Code through a787644e35adee7043520ac1f2db3bb2054cf880: GitHub Actions run 48709037048 completed successfully in all three jobs (Linux Java, Windows Java + PowerShell syntax, Gateway). npm production and development audits passed. This is not a comprehensive Maven vulnerability audit or a full security certification.
 

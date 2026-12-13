@@ -1,0 +1,369 @@
+package win.megaskill;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.ByteBuffer;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.*;
+import java.time.*;
+import java.time.format.DateTimeParseException;
+import java.util.*;
+import java.util.function.ToIntFunction;
+
+/** Durable history scoped to one library. Independent of the disposable Lucene index. */
+final class History implements AutoCloseable {
+    private final String url;
+    private final Connection writer;
+    private final ToIntFunction<String> tokens;
+    static final String MODEL = Embedder.REV + ":passage:mean-l2-v1:" + Embedder.DIM;
+
+    History(Path home, Path root, ToIntFunction<String> tokens) throws Exception {
+        this.tokens = tokens;
+        Path dir = Files.createDirectories(home.resolve("history"));
+        if (dir.toRealPath().startsWith(root)) throw new IllegalArgumentException("Keep history outside the library");
+        url = "jdbc:sqlite:" + dir.resolve(Filesafe.sha(root.toString()) + ".sqlite").toAbsolutePath();
+        writer = open();
+        try (Statement st = writer.createStatement()) {
+            st.execute("PRAGMA journal_mode=WAL");
+            st.execute("CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY, skill TEXT NOT NULL, path TEXT NOT NULL, UNIQUE(skill,path))");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS versions(
+                  id INTEGER PRIMARY KEY, document INTEGER NOT NULL REFERENCES documents(id),
+                  version TEXT NOT NULL, observed INTEGER NOT NULL, created INTEGER, modified INTEGER,
+                  action TEXT NOT NULL, author TEXT NOT NULL, restored_from INTEGER REFERENCES versions(id),
+                  restorable INTEGER NOT NULL, chars INTEGER NOT NULL, deleted INTEGER NOT NULL)
+                """);
+            st.execute("CREATE INDEX IF NOT EXISTS timeline ON versions(document,observed DESC,id DESC)");
+            st.execute("CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, sha TEXT UNIQUE NOT NULL, body TEXT NOT NULL)");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS version_chunks(
+                  revision INTEGER REFERENCES versions(id), pos INTEGER, chunk INTEGER NOT NULL REFERENCES chunks(id),
+                  original INTEGER NOT NULL, PRIMARY KEY(revision,original,pos)) WITHOUT ROWID
+                """);
+            st.execute("CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(body,content=chunks,content_rowid=id)");
+            st.execute("""
+                CREATE TRIGGER IF NOT EXISTS chunk_added AFTER INSERT ON chunks BEGIN
+                  INSERT INTO terms(rowid,body) VALUES(new.id,new.body);
+                END
+                """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS embeddings(
+                  chunk INTEGER REFERENCES chunks(id), model TEXT, vector BLOB NOT NULL,
+                  PRIMARY KEY(chunk,model)) WITHOUT ROWID
+                """);
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_events(
+                  id INTEGER PRIMARY KEY, skill TEXT NOT NULL, idea TEXT NOT NULL, observed INTEGER NOT NULL,
+                  status TEXT NOT NULL, note TEXT NOT NULL, author TEXT NOT NULL, revision INTEGER REFERENCES versions(id),
+                  previous TEXT NOT NULL, version TEXT NOT NULL UNIQUE)
+                """);
+            st.execute("CREATE INDEX IF NOT EXISTS idea_time ON knowledge_events(skill,idea,id DESC)");
+        } catch(Exception e) { writer.close(); throw e; }
+    }
+
+    Connection open() throws SQLException {
+        Connection c = DriverManager.getConnection(url);
+        try (Statement st = c.createStatement()) {
+            st.execute("PRAGMA foreign_keys=ON");
+            st.execute("PRAGMA busy_timeout=5000");
+        } catch(SQLException e) { c.close(); throw e; }
+        return c;
+    }
+
+    static PreparedStatement sql(Connection c, String query, Object... args) throws SQLException {
+        PreparedStatement p = c.prepareStatement(query);
+        try {
+            for (int i=0; i<args.length; i++) p.setObject(i+1,args[i]);
+            return p;
+        } catch(SQLException e) { p.close(); throw e; }
+    }
+
+    private static void update(Connection c, String query, Object... args) throws SQLException {
+        try (var p = sql(c,query,args)) { p.executeUpdate(); }
+    }
+    private static long scalar(Connection c, String query, Object... args) throws SQLException {
+        try (var p=sql(c,query,args); var r=p.executeQuery()) {
+            if (!r.next()) throw new IllegalStateException("Missing history record");
+            return r.getLong(1);
+        }
+    }
+    static String instant(long ms) { return Instant.ofEpochMilli(ms).toString(); }
+    static long cutoff(JsonNode a) {
+        if (!a.has("at")) return Long.MAX_VALUE;
+        try { return Instant.parse(a.get("at").asText()).toEpochMilli(); }
+        catch(DateTimeParseException | ArithmeticException e) { throw new IllegalArgumentException("Invalid at: use an ISO-8601 timestamp with timezone"); }
+    }
+
+    record Head(int id, String version, boolean deleted, long time) {}
+    private static Head head(Connection c, String skill, String path) throws SQLException {
+        try (var p=sql(c,"""
+            SELECT v.id,version,deleted,observed FROM documents d JOIN versions v ON v.document=d.id
+            WHERE skill=? AND path=? ORDER BY observed DESC,v.id DESC LIMIT 1
+            """,skill,path); var r=p.executeQuery()) {
+            return r.next()?new Head(r.getInt(1),r.getString(2),r.getBoolean(3),r.getLong(4)):null;
+        }
+    }
+    synchronized Head head(String skill,String path) throws SQLException { return head(writer,skill,path); }
+
+    record Source(long id,String skill,String path) {}
+    synchronized List<Source> liveAfter(long after) throws SQLException {
+        List<Source> rows=new ArrayList<>();
+        try (var p=sql(writer,"""
+            SELECT id,skill,path FROM documents d WHERE id>? AND
+            (SELECT deleted FROM versions WHERE document=d.id ORDER BY observed DESC,id DESC LIMIT 1)=0
+            ORDER BY id LIMIT 256
+            """,after); var r=p.executeQuery()) {
+            while(r.next()) rows.add(new Source(r.getLong(1),r.getString(2),r.getString(3)));
+        }
+        return rows;
+    }
+
+    // Paragraph breaks are stable anchors. Every character (including CRLF) belongs to exactly one piece.
+    record Piece(int pos,String text,String sha) {}
+    List<Piece> split(String text) throws Exception {
+        List<Piece> pieces=new ArrayList<>();
+        for (int start=0; start<text.length();) {
+            int end=Math.min(start+1400,text.length());
+            // Bound fragment count for large logs, generated tables and whitespace-heavy files.
+            int minChars=text.length()>64*1024?320:2;
+            for(int i=start+minChars-1; i<end; i++) {
+                if(text.charAt(i)=='\n' && (text.charAt(i-1)=='\n' ||
+                    i>start+1 && text.charAt(i-1)=='\r' && text.charAt(i-2)=='\n')) {
+                    end=i+1;
+                    break;
+                }
+            }
+            if(end<text.length() && Character.isHighSurrogate(text.charAt(end-1))) end--;
+            while(tokens.applyAsInt("passage: "+text.substring(start,end))>512) {
+                end=start+(end-start)*3/4;
+                if(end>start && Character.isHighSurrogate(text.charAt(end-1))) end--;
+                if(end<=start) throw new IllegalStateException("Token split failed");
+            }
+            String part=text.substring(start,end);
+            pieces.add(new Piece(start,part,Filesafe.sha(part)));
+            start=end;
+        }
+        return pieces;
+    }
+
+    // All document changes enter under Knowledge.mutations. A failed manifest never becomes a partial revision.
+    Head record(String skill,String path,String hash,String text,BasicFileAttributes attrs,
+                             String action,String author,Integer restoredFrom,boolean restorable) throws Exception {
+        return record(skill,path,hash,text,attrs,action,author,restoredFrom,restorable,text);
+    }
+    synchronized Head record(String skill,String path,String hash,String text,BasicFileAttributes attrs,
+                             String action,String author,Integer restoredFrom,boolean restorable,String searchable) throws Exception {
+        Head prev=head(skill,path);
+        boolean deleted=text==null;
+        if(deleted && (prev==null || prev.deleted)) return prev;
+        if(!deleted && prev!=null && !prev.deleted && hash.equals(prev.version) && restoredFrom==null) return prev;
+        if(deleted) hash=Filesafe.sha("deleted\n"+skill+"\n"+path+"\n"+prev.id+"\n"+prev.version);
+        long observed=Math.max(System.currentTimeMillis(),prev==null?0:prev.time+1);
+        List<Piece> parts=deleted ? List.of() : split(searchable);
+        List<Piece> original=Objects.equals(text,searchable) ? List.of() : split(text);
+        writer.setAutoCommit(false);
+        try {
+            update(writer,"INSERT OR IGNORE INTO documents(skill,path) VALUES(?,?)",skill,path);
+            long doc=scalar(writer,"SELECT id FROM documents WHERE skill=? AND path=?",skill,path);
+            update(writer,"""
+                INSERT INTO versions(document,version,observed,created,modified,action,author,restored_from,restorable,chars,deleted)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,doc,hash,observed,attrs==null?null:attrs.creationTime().toMillis(),
+                attrs==null?null:attrs.lastModifiedTime().toMillis(),action,author,restoredFrom,
+                restorable?1:0,deleted?0:text.length(),deleted?1:0);
+            int revision=Math.toIntExact(scalar(writer,"SELECT last_insert_rowid()"));
+            try(var insert=writer.prepareStatement("INSERT OR IGNORE INTO chunks(sha,body) VALUES(?,?)");
+                var link=writer.prepareStatement("INSERT INTO version_chunks VALUES(?,?,(SELECT id FROM chunks WHERE sha=?),?)")) {
+                addParts(insert,link,revision,parts,0);
+                addParts(insert,link,revision,original,1);
+            }
+            writer.commit();
+            return new Head(revision,hash,deleted,observed);
+        } catch(Exception e) { writer.rollback(); throw e; }
+        finally { writer.setAutoCommit(true); }
+    }
+    private static void addParts(PreparedStatement insert, PreparedStatement link, int revision,
+                                 List<Piece> pieces,int original) throws SQLException {
+        for(Piece part:pieces) {
+            insert.setString(1,part.sha); insert.setString(2,part.text); insert.executeUpdate();
+            link.setInt(1,revision); link.setInt(2,part.pos); link.setString(3,part.sha);
+            link.setInt(4,original); link.executeUpdate();
+        }
+    }
+    Head delete(String skill,String path,String author) throws Exception {
+        return record(skill,path,null,null,null,"delete",author,null,false);
+    }
+
+    record Revision(int id,String hash,boolean deleted,boolean restorable,String text) {}
+    static Revision revision(Connection c,String skill,String path,int id) throws Exception {
+        String hash; boolean deleted,restorable; int chars;
+        try(var p=sql(c,"""
+            SELECT version,deleted,restorable,chars FROM versions v JOIN documents d ON d.id=v.document
+            WHERE d.skill=? AND d.path=? AND v.id=?
+            """,skill,path,id); var r=p.executeQuery()){
+            if(!r.next()) throw new IllegalArgumentException("REVISION_NOT_FOUND");
+            hash=r.getString(1); deleted=r.getBoolean(2); restorable=r.getBoolean(3); chars=r.getInt(4);
+        }
+        StringBuilder text=new StringBuilder(chars);
+        try(var p=sql(c,"""
+            SELECT pos,body,sha FROM version_chunks vc JOIN chunks c ON vc.chunk=c.id
+            WHERE revision=? AND original=(SELECT max(original) FROM version_chunks WHERE revision=?) ORDER BY pos
+            """,id,id); var r=p.executeQuery()) {
+            while(r.next()) {
+                String part=r.getString(2);
+                if(r.getInt(1)!=text.length() || !Filesafe.sha(part).equals(r.getString(3))) throw new IllegalStateException("Damaged history chunk");
+                text.append(part);
+            }
+        }
+        String value=text.toString();
+        if(chars!=value.length() || restorable&&!hash.equals(Filesafe.sha(value))) throw new IllegalStateException("Damaged revision");
+        return new Revision(id,hash,deleted,restorable,value);
+    }
+    Revision revision(String skill,String path,int id) throws Exception {
+        try(var c=open()) { return revision(c,skill,path,id); }
+    }
+
+    private static String slice(String s,int offset,int limit) {
+        int start=Math.min(offset,s.length());
+        if(start<s.length() && Character.isLowSurrogate(s.charAt(start))) throw new IllegalArgumentException("Offset splits a character");
+        int end=start+Math.min(limit,s.length()-start);
+        if(end<s.length() && Character.isHighSurrogate(s.charAt(end-1))) end+=(end-start==1?1:-1);
+        return s.substring(start,end);
+    }
+    Object get(String skill,String path,JsonNode a) throws Exception {
+        Revision v=revision(skill,path,a.get("revision").asInt());
+        int offset=a.path("offset").asInt(0);
+        String page=slice(v.text,offset,a.path("limit").asInt(16000));
+        int next=offset+page.length();
+        return Map.of("skill",skill,"path",path,"revision",v.id,"version",v.hash,"deleted",v.deleted,
+            "restorable",v.restorable,"text",page,"next_offset",next<v.text.length()?next:-1,"total_chars",v.text.length());
+    }
+
+    Object compare(String skill,String path,JsonNode a) throws Exception {
+        Revision left=revision(skill,path,a.get("from_revision").asInt());
+        Revision right=revision(skill,path,a.get("to_revision").asInt());
+        String x=left.text,y=right.text;
+        int start=0, tails=0, min=Math.min(x.length(),y.length());
+        while(start<min && x.charAt(start)==y.charAt(start)) start++;
+        if(start>0 && Character.isHighSurrogate(x.charAt(start-1))) start--;
+        while(tails<min-start && x.charAt(x.length()-tails-1)==y.charAt(y.length()-tails-1)) tails++;
+        if(tails>0 && Character.isLowSurrogate(x.charAt(x.length()-tails))) tails--;
+        String removed=x.substring(start,x.length()-tails),added=y.substring(start,y.length()-tails);
+        int limit=a.path("limit").asInt(4000);
+        return Map.ofEntries(Map.entry("skill",skill),Map.entry("path",path),Map.entry("from_revision",left.id),
+            Map.entry("to_revision",right.id),Map.entry("from_deleted",left.deleted),Map.entry("to_deleted",right.deleted),
+            Map.entry("start_offset",start),Map.entry("removed_chars",removed.length()),Map.entry("added_chars",added.length()),
+            Map.entry("removed",slice(removed,0,limit)),Map.entry("added",slice(added,0,limit)),
+            Map.entry("truncated",Math.max(removed.length(),added.length())>limit));
+    }
+
+    Object list(String skill, String path, JsonNode a) throws Exception {
+        int offset=a.path("offset").asInt(0),limit=a.path("limit").asInt(30);
+        List<Object> items=new ArrayList<>();
+        try(var c=open(); var p=sql(c,"""
+            SELECT v.* FROM versions v JOIN documents d ON d.id=v.document
+            WHERE skill=? AND path=? AND observed<=? ORDER BY observed DESC,v.id DESC LIMIT ? OFFSET ?
+            """,skill,path,cutoff(a),limit+1,offset); var r=p.executeQuery()) {
+            while(r.next()) {
+                Map<String,Object> row=new LinkedHashMap<>();
+                row.put("revision",r.getInt("id"));row.put("version",r.getString("version"));
+                row.put("observed_at",instant(r.getLong("observed")));
+                if(!r.getBoolean("deleted")) {
+                    row.put("created_at",instant(r.getLong("created")));
+                    row.put("modified_at",instant(r.getLong("modified")));
+                }
+                row.put("action",r.getString("action")); row.put("author",r.getString("author"));
+                row.put("total_chars",r.getInt("chars")); row.put("deleted",r.getBoolean("deleted"));
+                row.put("restorable",r.getBoolean("restorable"));
+                if(r.getObject("restored_from")!=null) row.put("restored_from",r.getInt("restored_from"));
+                items.add(row);
+            }
+        }
+        return Map.of("skill",skill,"path",path,"items",items.subList(0,Math.min(items.size(),limit)),
+            "next_offset",items.size()>limit?offset+limit:-1);
+    }
+
+    // Event streams survive document edits. Compare-and-swap on the last event prevents lost decisions.
+    synchronized Object addEvent(String skill,JsonNode a) throws Exception {
+        String idea=a.get("idea").asText(), status=a.get("status").asText(), note=a.get("note").asText();
+        String previous="new",author=a.path("author").asText("mcp");
+        if(idea.isBlank()||note.isBlank()||author.isBlank()) throw new IllegalArgumentException("Blank event field");
+        long now=System.currentTimeMillis();
+        try(var p=sql(writer,"SELECT version,observed FROM knowledge_events WHERE skill=? AND idea=? ORDER BY id DESC LIMIT 1",skill,idea);
+            var r=p.executeQuery()) {
+            if(r.next()) { previous=r.getString(1); now=Math.max(now,r.getLong(2)+1); }
+        }
+        if(!previous.equals(a.get("expected_version").asText())) throw new IllegalArgumentException("VERSION_CONFLICT: reread idea history");
+        Integer source=null;
+        if(a.has("revision")!=a.has("path")) throw new IllegalArgumentException("Supply both source path and revision");
+        if(a.has("revision")) {
+            source=a.get("revision").asInt();
+            try(var p=sql(writer,"SELECT observed FROM versions v JOIN documents d ON v.document=d.id WHERE skill=? AND path=? AND v.id=? AND deleted=0",
+                           skill,a.get("path").asText(),source); var r=p.executeQuery()) {
+                if(!r.next()) throw new IllegalArgumentException("REVISION_NOT_FOUND");
+                now=Math.max(now,r.getLong(1));
+            }
+        }
+        String version=Filesafe.sha(Main.JSON.writeValueAsString(Arrays.asList(skill,idea,previous,now,status,note,author,source)));
+        update(writer,"INSERT INTO knowledge_events(skill,idea,observed,status,note,author,revision,previous,version) VALUES(?,?,?,?,?,?,?,?,?)",
+            skill,idea,now,status,note,author,source,previous,version);
+        return Map.of("skill",skill,"idea",idea,"version",version,"status",status,"observed_at",instant(now));
+    }
+
+    Object events(String skill,JsonNode a) throws Exception {
+        int offset=a.path("offset").asInt(0),limit=a.path("limit").asInt(20);
+        List<Object> items=new ArrayList<>();
+        String mode=a.path("mode").asText("all");
+        String filter=switch(mode) {
+            case "current" -> " AND e.id=latest AND e.status NOT IN ('rejected','obsolete','archived')";
+            case "historical" -> " AND (e.id<>latest OR e.status IN ('rejected','obsolete','archived'))";
+            case "research" -> " AND e.status IN ('hypothesis','experiment','partial','verified','rejected')";
+            default -> "";
+        };
+        try(var c=open(); var p=sql(c,"""
+            WITH scoped AS (
+              SELECT *,max(id) OVER (PARTITION BY idea) latest,
+                     max(CASE WHEN status='verified' THEN observed END) OVER (PARTITION BY idea ORDER BY id) verified
+              FROM knowledge_events
+              WHERE skill=? AND observed<=? AND (? IS NULL OR idea=?)
+            )
+            SELECT e.*,d.path FROM scoped e LEFT JOIN versions v ON e.revision=v.id
+            LEFT JOIN documents d ON d.id=v.document
+            WHERE (? IS NULL OR e.status=?) AND (? IS NULL OR instr(e.note,?)>0 OR instr(e.idea,?)>0)
+            """+filter+" ORDER BY e.id DESC LIMIT ? OFFSET ?",skill,cutoff(a),
+            a.path("idea").asText(null),a.path("idea").asText(null),a.path("status").asText(null),a.path("status").asText(null),
+            a.path("query").asText(null),a.path("query").asText(null),a.path("query").asText(null),limit+1,offset);
+            var r=p.executeQuery()){
+            while(r.next()) {
+                Map<String,Object> row=new LinkedHashMap<>();
+                for(String field:List.of("idea","status","note","author","version","previous")) row.put(field,r.getString(field));
+                row.put("observed_at",instant(r.getLong("observed")));
+                if(r.getObject("verified")!=null) row.put("last_verified_at",instant(r.getLong("verified")));
+                row.put("latest",r.getInt("id")==r.getInt("latest"));
+                if(r.getObject("revision")!=null) {row.put("revision",r.getInt("revision"));row.put("path",r.getString("path"));}
+                items.add(row);
+            }
+        }
+        return Map.of("skill",skill,"items",items.subList(0,Math.min(items.size(),limit)),
+            "next_offset",items.size()>limit?offset+limit:-1);
+    }
+    static byte[] encode(float[] vector) {
+        ByteBuffer b=ByteBuffer.allocate(vector.length*Float.BYTES);
+        b.asFloatBuffer().put(vector);
+        return b.array();
+    }
+    static float[] decode(byte[] vector) {
+        float[] v=new float[Embedder.DIM];
+        ByteBuffer.wrap(vector).asFloatBuffer().get(v);
+        return v;
+    }
+    static float[] cached(Connection c,long chunk,String text,Embedder model) throws Exception {
+        try(var p=sql(c,"SELECT vector FROM embeddings WHERE chunk=? AND model=?",chunk,MODEL); var r=p.executeQuery()) {
+            if(r.next()) return decode(r.getBytes(1));
+        }
+        float[] vector=model.embed("passage: "+text);
+        update(c,"INSERT OR IGNORE INTO embeddings(chunk,model,vector) VALUES(?,?,?)",chunk,MODEL,encode(vector));
+        return vector;
+    }
+    @Override public void close() throws SQLException { writer.close(); }
+}

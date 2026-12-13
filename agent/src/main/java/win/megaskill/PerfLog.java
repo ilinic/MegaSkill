@@ -57,7 +57,8 @@ final class PerfLog implements AutoCloseable {
  static long elapsed(long since){return System.nanoTime()-since;}
  static String safeId(String s){return s!=null&&(UUID.matcher(s).matches()||HEX.matcher(s).matches())?s:"";}
  static String toolName(String s){return switch(s==null?"":s){
-  case "list_skills","get_skill","list_documents","search_knowledge","read_document","write_document","create_skill","delete_document","get_status"->s;
+  case "list_skills","get_skill","list_documents","search_knowledge","read_document","write_document","create_skill","delete_document","get_status",
+       "get_history","get_version","compare_versions","restore_version","search_at_date","get_knowledge_history","record_knowledge_event"->s;
   default->"unknown";};}
  // Salted process-local fingerprint: useful for repeated edits to the same path, no raw path stored.
  static String target(String s){

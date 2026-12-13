@@ -6,3 +6,7 @@ dist/
 !.dev.vars.example
 *.log
 .idea/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

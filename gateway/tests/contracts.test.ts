@@ -16,6 +16,17 @@ describe("shared MCP contract",()=>{
   expect(validate("search_knowledge",{skill:"robotics",query:"x",top_k:21})).toBe(false);
   expect(validate("search_knowledge",{skill:"robotics",query:"x",user_id:"other"})).toBe(false);
  });
+ it("requires a revision and current version for restores, and scopes history reads",()=>{
+  const file={skill:"demo",path:"notes.md",revision:1};
+  expect(validate("restore_version",file)).toBe(false);
+  expect(validate("restore_version",{...file,expected_revision:2,expected_version:"a".repeat(64)})).toBe(true);
+  expect(validate("get_version",{...file,limit:24001})).toBe(false);
+  expect(validate("get_history",{path:"notes.md"})).toBe(false);
+  expect(validate("compare_versions",{skill:"demo",path:"notes.md",from_revision:1,to_revision:2})).toBe(true);
+  expect(validate("search_at_date",{skill:"demo",query:"water"})).toBe(false);
+  expect(validate("record_knowledge_event",{skill:"demo",idea:"H",status:"decision",note:"record",expected_version:"new"})).toBe(true);
+  expect(validate("get_knowledge_history",{skill:"demo",mode:"research"})).toBe(true);
+ });
  it("checks document mutation options and versions",()=>{
   expect(validate("delete_document",{skill:"x",path:"notes.md"})).toBe(false);
   expect(validate("delete_document",{skill:"x",path:"notes.md",expected_version:"a".repeat(64)})).toBe(true);
