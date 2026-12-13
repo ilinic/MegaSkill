@@ -84,6 +84,8 @@ final class TemporalIndex implements AutoCloseable {
     private static void range(Document d,long from,long through){d.add(new LongRange("valid",new long[]{from},new long[]{through}));}
     private List<Document> build(TemporalStore.Job job)throws Exception{
         List<Document> docs=new ArrayList<>();
+        List<History.EmbeddingInput> window=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
+        List<Document> pending=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
         try(var c=history.open();var cache=history.open();
             var p=History.sql(c,"""
                 WITH intervals AS (
@@ -107,14 +109,14 @@ final class TemporalIndex implements AutoCloseable {
                     String body=r.getString("body");
                     if(body.isBlank())continue;
                     byte[] bytes=r.getBytes("vector");
-                    float[] v;if(bytes==null)v=History.cached(cache,id,body,model);else{PerfLog.cache(true);v=History.decode(bytes);}
                     doc=new Document();
                     doc.add(new StringField("document",Long.toString(job.document()),Field.Store.NO));
                     doc.add(new StringField("skill",job.skill(),Field.Store.NO));
                     doc.add(new StoredField("document_id",job.document()));
                     doc.add(new StoredField("chunk_id",id));
                     doc.add(new TextField("text",body,Field.Store.NO));
-                    doc.add(new KnnFloatVectorField("vector",v,VectorSimilarityFunction.DOT_PRODUCT));
+                    pending.add(doc);window.add(new History.EmbeddingInput(id,body,bytes));
+                    if(window.size()==AdaptiveBatch.MAX_ITEMS){attachVectors(cache,window,pending);window.clear();pending.clear();}
                     from=start;to=stop;
                 }else if(doc!=null){
                     if(to==Long.MAX_VALUE||start<=to+1)to=Math.max(to,stop);
@@ -122,8 +124,13 @@ final class TemporalIndex implements AutoCloseable {
                 }
             }
             if(doc!=null){range(doc,from,to);docs.add(doc);}
+            if(!window.isEmpty())attachVectors(cache,window,pending);
         }
         return docs;
+    }
+    private void attachVectors(Connection cache,List<History.EmbeddingInput> window,List<Document> docs)throws Exception{
+        var vectors=History.cachedBatch(cache,window,model,()->closing);
+        for(int i=0;i<docs.size();i++)docs.get(i).add(new KnnFloatVectorField("vector",vectors.get(i),VectorSimilarityFunction.DOT_PRODUCT));
     }
     /** Returns null while the scope is dirty. No incomplete results are advertised as authoritative. */
     Object search(String skill,String text,long at,float[] vector,int k)throws Exception{try(var span=PerfLog.span("temporal.search");var watch=PerfLog.watch("temporal.search")){

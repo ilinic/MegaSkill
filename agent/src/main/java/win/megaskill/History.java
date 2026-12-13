@@ -449,5 +449,47 @@ final class History implements AutoCloseable {
         update(c,"INSERT OR IGNORE INTO embeddings(chunk,model,vector) VALUES(?,?,?)",chunk,MODEL,encode(vector));
         return vector;
     }}
+    record EmbeddingInput(long chunk,String text,byte[] existing){}
+    static List<float[]> cachedBatch(Connection c,List<EmbeddingInput> rows,Embedder model,
+                                     java.util.function.BooleanSupplier cancelled)throws Exception{
+        if(rows.size()>AdaptiveBatch.MAX_ITEMS)throw new IllegalArgumentException("Embedding window too large");
+        try(var timing=PerfLog.span("sqlite.embedding.window")){
+            timing.count(rows.size());
+            Map<Long,float[]> vectors=new HashMap<>();
+            Map<Long,String> misses=new LinkedHashMap<>();
+            try(var p=c.prepareStatement("SELECT vector FROM embeddings WHERE chunk=? AND model=?")){
+                for(var row:rows){
+                    if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+                    if(vectors.containsKey(row.chunk)||misses.containsKey(row.chunk)){PerfLog.cache(true);continue;}
+                    byte[] bytes=row.existing;
+                    if(bytes==null){
+                        p.setLong(1,row.chunk);p.setString(2,MODEL);
+                        try(var r=p.executeQuery()){if(r.next())bytes=r.getBytes(1);}
+                    }
+                    if(bytes!=null){PerfLog.cache(true);vectors.put(row.chunk,decode(bytes));}
+                    else{PerfLog.cache(false);misses.put(row.chunk,"passage: "+row.text);}
+                }
+            }
+            if(!misses.isEmpty()){
+                List<float[]> computed=model.embedBackground(new ArrayList<>(misses.values()),cancelled);
+                if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+                int i=0;for(long id:misses.keySet())vectors.put(id,computed.get(i++));
+                long began=PerfLog.now();
+                try(var tx=PerfLog.span("sqlite.embedding.transaction")){
+                    tx.count(misses.size());
+                    c.setAutoCommit(false);
+                    try(var p=c.prepareStatement("INSERT OR IGNORE INTO embeddings(chunk,model,vector) VALUES(?,?,?)")){
+                        for(long id:misses.keySet()){
+                            p.setLong(1,id);p.setString(2,MODEL);p.setBytes(3,encode(vectors.get(id)));p.addBatch();
+                        }
+                        p.executeBatch();
+                        try(var commit=PerfLog.span("sqlite.commit")){c.commit();}
+                    }catch(Exception ex){PerfLog.sqlFailure(ex);c.rollback();model.storagePressure();throw ex;}
+                    finally{c.setAutoCommit(true);}
+                }finally{if(PerfLog.elapsed(began)>100_000_000L)model.storagePressure();}
+            }
+            return rows.stream().map(row->vectors.get(row.chunk)).toList();
+        }
+    }
     @Override public void close() throws SQLException { writer.close(); }
 }

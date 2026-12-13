@@ -328,26 +328,36 @@ final class Knowledge implements AutoCloseable {
   source.add(new StoredField("revision",head.id()));
   block.add(source);
   try(var db=history.open();var cache=history.open();
-      var parts=History.sql(db,"SELECT pos,chunk,body FROM version_chunks JOIN chunks ON chunk=chunks.id WHERE revision=? AND original=0 ORDER BY pos",head.id());
+      var parts=History.sql(db,"SELECT vc.pos,vc.chunk,ch.body,e.vector FROM version_chunks vc JOIN chunks ch ON vc.chunk=ch.id LEFT JOIN embeddings e ON e.chunk=vc.chunk AND e.model=? WHERE vc.revision=? AND vc.original=0 ORDER BY vc.pos",History.MODEL,head.id());
       var rows=parts.executeQuery()){
+   List<History.EmbeddingInput> window=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
+   List<Integer> offsets=new ArrayList<>(AdaptiveBatch.MAX_ITEMS);
    while(rows.next()){
     if(closing)throw new CancellationException();
     String chunk=rows.getString("body");
     if(chunk.isBlank())continue;
-    float[] vector=History.cached(cache,rows.getLong("chunk"),chunk,embeddings);
-    Document d=base(id,skill,hash,"chunk");
-    d.add(new TextField("text",chunk,Field.Store.YES));
-    d.add(new StoredField("offset",rows.getInt("pos")));
-    d.add(new StoredField("revision",head.id()));
-    d.add(new StoredField("observed_at",History.instant(head.time())));
-    d.add(new KnnFloatVectorField("vector",vector,VectorSimilarityFunction.DOT_PRODUCT));
-    block.add(d);
+    window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
+    if(window.size()==AdaptiveBatch.MAX_ITEMS){appendChunks(cache,block,window,offsets,id,skill,hash,head);window.clear();offsets.clear();}
    }
+   if(!window.isEmpty())appendChunks(cache,block,window,offsets,id,skill,hash,head);
   }
   chunks.count(block.size()-1);}
   // No commit per file: the scan commits in batches. A crash loses only uncommitted work, which the next scan redoes.
   {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return false;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
   return true;
+ }
+ private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
+                           String id,String skill,String hash,History.Head head)throws Exception{
+  var vectors=History.cachedBatch(cache,window,embeddings,()->closing);
+  for(int i=0;i<window.size();i++){
+   Document d=base(id,skill,hash,"chunk");
+   d.add(new TextField("text",window.get(i).text(),Field.Store.YES));
+   d.add(new StoredField("offset",offsets.get(i)));
+   d.add(new StoredField("revision",head.id()));
+   d.add(new StoredField("observed_at",History.instant(head.time())));
+   d.add(new KnnFloatVectorField("vector",vectors.get(i),VectorSimilarityFunction.DOT_PRODUCT));
+   block.add(d);
+  }
  }
  // Archive exact UTF-8 (including BOM) so a restored file has the same SHA. Other formats retain extracted text only.
  private String archiveText(Path p)throws Exception{
@@ -441,7 +451,7 @@ final class Knowledge implements AutoCloseable {
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -519,7 +529,7 @@ final class Knowledge implements AutoCloseable {
  private float[] queryVector(String text)throws Exception{
   // Queries may be up to 4000 characters; keep the leading part that fits the 512-token model window.
   String q="query: "+text;
-  while(embeddings.tokens(q)>512){int end=q.length()*3/4;if(Character.isHighSurrogate(q.charAt(end-1)))end--;q=q.substring(0,end);}
+  while(embeddings.queryTokens(q)>512){int end=q.length()*3/4;if(Character.isHighSurrogate(q.charAt(end-1)))end--;q=q.substring(0,end);}
   float[] vector;try(var span=PerfLog.span("search.embedding")){vector=embeddings.embed(q);}
   return vector;
  }
