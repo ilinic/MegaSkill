@@ -1,6 +1,21 @@
 # MegaSkill — agent entry point
 Read this file before changing code. This repository is the self-contained source of truth; no previous chat is required.
 
+## Installation by AI agents
+
+When a user asks to install MegaSkill, perform the following steps on their machine rather than merely printing instructions. This is an end-user installation, not a development task.
+
+1. Detect the OS, architecture, shell and current AI client. Check for an existing installation and reuse it; do not clone into a project workspace unnecessarily. Use a stable user-owned directory and preserve existing knowledge, indexes and configuration.
+2. Check Git and JDK 21+; install missing prerequisites from trusted official sources or the OS package manager, subject to user approval and host permissions. Verify the actual Java executable and version. On Windows, setup can obtain Maven itself; on other platforms check Maven 3.9+.
+3. Clone https://github.com/ilinic/MegaSkill.git into the chosen directory if not already installed. Do not reset or overwrite local changes. Read the current README and operations guide.
+4. On Windows, run the existing setup.bat from its checkout using CMD. Allow local build, tests, self-check and initial model download to finish. If the script asks to close an existing process, request an orderly exit; never force-kill it. If setup opens an account dialog, local MCP does not require pairing: ask the user to cancel it if necessary. On Linux/macOS, use the documented Maven build and Java headless startup below; these platforms are not yet fully validated.
+5. For headless local use, build with `mvn -B -f agent/pom.xml package`, check with `java -jar agent/target/megaskill.jar --check`, then start `java -jar agent/target/megaskill.jar --serve --offline` as a persistent user-owned process using the platform's available process management. Do not start a second serving process if one already runs. Keep the thin JAR and target/lib together.
+6. Register the local MCP server named megaskill in the current client's user-level configuration, using its supported CLI or configuration format. Use the absolute path to the verified Java executable and arguments `-jar`, absolute path to `agent/target/megaskill.jar`, and `--stdio`. Use the same MEGASKILL_HOME as the serving process. Preserve all unrelated MCP entries; avoid duplicate registration. Do not assume all clients use the same JSON format. Prefer the client's own documented commands.
+7. Wait for model initialization and verify the MCP connection using initialize/tools discovery and get_status and list_skills. If the current session cannot reload MCP configuration, tell the user exactly how to restart/reload the client, and report verification as pending rather than claiming success.
+8. Report the installation path, library location, connection status and any remaining manual action. For future sessions, use MegaSkill to retrieve relevant existing knowledge and store useful findings with sources when authorized; see the tool schemas and skill instructions.
+
+For local installation, do not deploy Cloudflare, create cloud resources, require OAuth, change source code, publish builds, or upload private documents. Do not request credentials for local MCP. Ask only for necessary permissions or unavoidable user interactions. Remote browser-only clients need separate authorized pairing and compatible remote MCP support; do not claim to install onto a user's machine from a remote sandbox.
+
 ## Reading order
 1. [README.md](README.md) — user setup and product overview.
 2. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design decisions, module map, data and request flows.
