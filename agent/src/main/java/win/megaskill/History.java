@@ -62,6 +62,7 @@ final class History implements AutoCloseable {
             st.execute("CREATE TABLE IF NOT EXISTS analysis_candidates(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), idea TEXT NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
             st.execute("CREATE TABLE IF NOT EXISTS analysis_retry(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
         } catch(Exception e) { writer.close(); throw e; }
+        try{Catalog.init(writer);}catch(Exception e){writer.close();throw e;}
     }
 
     Connection open() throws SQLException {

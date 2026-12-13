@@ -85,17 +85,25 @@ final class FolderSettings {
                 &&Filesafe.resolve(s.path,s.path.relativize(p).toString().replace(java.io.File.separatorChar,'/')).equals(p);
         }catch(Exception e){return false;}
     }
-    static List<Path> files(Source s)throws IOException{
-        List<Path> result=new ArrayList<>();
-        if(!Files.isDirectory(s.path)||!s.path.toRealPath().equals(s.path))return result;
-        Files.walkFileTree(s.path,new SimpleFileVisitor<>(){
+    @FunctionalInterface interface FileAction {void accept(Path p)throws Exception;}
+    /** Streaming traversal: memory is proportional to directory depth, not the corpus. */
+    static void visitFiles(Source s,FileAction action)throws Exception{
+        if(!Files.isDirectory(s.path)||!s.path.toRealPath().equals(s.path))return;
+        class ActionFailure extends IOException {ActionFailure(Exception cause){super(cause);}}
+        try{Files.walkFileTree(s.path,new SimpleFileVisitor<>(){
             @Override public FileVisitResult preVisitDirectory(Path d,BasicFileAttributes a)throws IOException{
                 if(!d.equals(s.path)&&(s.excludes(d)||!allowed(s.path.relativize(d))||Files.isSymbolicLink(d)||!d.toRealPath().equals(d)))return FileVisitResult.SKIP_SUBTREE;
                 return FileVisitResult.CONTINUE;
             }
-            @Override public FileVisitResult visitFile(Path p,BasicFileAttributes a){if(safeFile(s,p))result.add(p);return FileVisitResult.CONTINUE;}
+            @Override public FileVisitResult visitFile(Path p,BasicFileAttributes a)throws IOException{
+                if(safeFile(s,p))try{action.accept(p);}catch(Exception e){throw new ActionFailure(e);}
+                return FileVisitResult.CONTINUE;
+            }
             @Override public FileVisitResult visitFileFailed(Path p,IOException e){return FileVisitResult.CONTINUE;}
-        });
-        return result;
+        });}catch(ActionFailure e){throw (Exception)e.getCause();}
+    }
+    // Compatibility helper for small fixtures; production scanning uses visitFiles.
+    static List<Path> files(Source s)throws Exception{
+        List<Path> result=new ArrayList<>();visitFiles(s,result::add);return result;
     }
 }

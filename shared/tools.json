@@ -39,7 +39,7 @@
   },
   {
     "name": "list_documents",
-    "description": "List files in one skill, paginated.",
+    "description": "List catalogued documents in one skill without walking the filesystem. Use after_path for efficient deep pagination; offset remains supported. The catalog may be incomplete during indexing.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -56,6 +56,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 100
+        },
+        "after_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Exclusive cursor: next_path from the previous page. Do not combine with nonzero offset."
         }
       },
       "required": [
