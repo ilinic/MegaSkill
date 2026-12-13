@@ -19,6 +19,18 @@ setup.bat report
 ```
 STDIO is an MCP adapter to already-running agent, not a second model. Configure host-specific MCP syntax with absolute JAR path and same MEGASKILL_HOME. Online clients must support remote MCP OAuth; plan/host compatibility must be tested independently.
 
+External read-only folders configured in `sources.json` index document formats (`md`, `txt`, `pdf`, `doc`, `docx`, `rtf`, `odt`, `epub`) by default. To override extensions globally or for one folder without modifying code, edit `sources.json` (the Desktop UI preserves per-folder overrides on save):
+```json
+{
+  "localModel": false,
+  "folders": [
+    "C:\\Users\\user\\Documents",
+    {"path": "C:\\Users\\user\\ResearchCode", "extensions": ["md", "txt", "py", "json"]}
+  ]
+}
+```
+Use `"extensions": "*"` for a folder to allow all supported text/code/document formats there. Optional local CPU analysis runs via `llama-server.exe` on `127.0.0.1` (`2–4` threads, prompt-cache enabled, auto-unloads after 120 s idle, max 3 retries per chunk).
+
 ## Local tests
 ```sh
 mvn -B -f agent/pom.xml test

@@ -38,6 +38,41 @@ class FolderSettingsTest {
   settings.save(project.toString(),false);
   var src=settings.get().sources().getFirst();
   assertEquals(java.util.List.of(doc.toRealPath()),FolderSettings.files(src));
+  assertTrue(src.acceptsExtension("md"));
+  assertTrue(src.acceptsExtension("txt"));
+  assertTrue(src.acceptsExtension("pdf"));
+  assertTrue(src.acceptsExtension("doc"));
+  assertTrue(src.acceptsExtension("docx"));
+  assertFalse(src.acceptsExtension("json"));
+  assertFalse(src.acceptsExtension("py"));
+ }
+ @Test void supportsAndPreservesPerFolderExtensionOverrides()throws Exception{
+  Path home=Files.createDirectories(temp.resolve("home")),lib=Files.createDirectories(temp.resolve("library"));
+  Path docsDir=Files.createDirectories(temp.resolve("docs")),codeDir=Files.createDirectories(temp.resolve("code"));
+  Files.writeString(home.resolve("sources.json"),Main.JSON.writeValueAsString(java.util.Map.of(
+      "localModel",true,
+      "extensions",java.util.List.of("md",".txt","pdf"),
+      "folders",java.util.List.of(
+          docsDir.toString(),
+          java.util.Map.of("path",codeDir.toString(),"extensions",java.util.List.of("md",".py",".json"))
+      ))));
+  var settings=new FolderSettings(home,lib);
+  assertEquals(2,settings.get().sources().size());
+  var first=settings.get().sources().get(0);
+  var second=settings.get().sources().get(1);
+  assertFalse(first.customExtensions());
+  assertTrue(first.acceptsExtension("txt"));
+  assertFalse(first.acceptsExtension("docx"));
+  assertFalse(first.acceptsExtension("py"));
+  assertTrue(second.customExtensions());
+  assertTrue(second.acceptsExtension("py"));
+  assertTrue(second.acceptsExtension("json"));
+  assertFalse(second.acceptsExtension("txt"));
+  // Saving via the Desktop UI string list must keep top-level & per-folder extension overrides.
+  settings.save(docsDir+"\n"+codeDir,true);
+  var reloaded=new FolderSettings(home,lib);
+  assertTrue(reloaded.get().sources().get(1).acceptsExtension("py"));
+  assertFalse(reloaded.get().sources().get(0).acceptsExtension("docx"));
  }
  @Test void acceptsQuotedParentAndExcludesManagedLibrary()throws Exception{
   Path home=Files.createDirectories(temp.resolve("home"));

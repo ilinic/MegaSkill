@@ -24,7 +24,9 @@ final class AnalysisWorker implements AutoCloseable {
     }
     String status(){return status;}
     static boolean interesting(String text){
-        String s=text.toLowerCase(Locale.ROOT);
+        String trimmed=text.strip();
+        if(trimmed.startsWith("#")&&!trimmed.contains("\n"))return false;
+        String s=trimmed.toLowerCase(Locale.ROOT);
         return s.length()>=25&&java.util.regex.Pattern.compile(
             "hypothes|experiment|propos|design|decision|result|limit|bottleneck|failed|verified|benchmark|гипотез|эксперимент|предлаг|предлож|решени|результат|огранич|провер|опровер|архитектур|иде[яиюй]").matcher(s).find();
     }
@@ -42,10 +44,17 @@ final class AnalysisWorker implements AutoCloseable {
         try{
             if(!folders.get().localModel()){status="Disabled";return;}
             if(!LocalModel.supported()){status="Unavailable on this platform";return;}
-            if(System.currentTimeMillis()<retryAt)return;
+            if(System.currentTimeMillis()<retryAt){
+                LocalModel idle=model.get();if(idle!=null)idle.stopIfIdle(LocalModel.IDLE_UNLOAD_MS);
+                return;
+            }
             var cfg=folders.get();
             var job=history.nextAnalysis(cfg.sources().stream().map(FolderSettings.Source::id).toList());
-            if(job==null){status="Up to date";return;}
+            if(job==null){
+                status="Up to date";
+                LocalModel idle=model.get();if(idle!=null)idle.stopIfIdle(LocalModel.IDLE_UNLOAD_MS);
+                return;
+            }
             String candidate=null;
             if(interesting(job.body())){
                 status="Analyzing (first use downloads the model)";

@@ -424,9 +424,15 @@ final class History implements AutoCloseable {
         update(writer,"INSERT OR IGNORE INTO analysis_done(revision,chunk) VALUES(?,?)",job.revision,job.chunk);
         update(writer,"DELETE FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);
     }}}
+    static final int MAX_ANALYSIS_RETRIES=3;
     void deferAnalysis(AnalysisJob job)throws SQLException{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.deferAnalysis.lock",waiting)){
         long attempts=0;
         try(var p=sql(writer,"SELECT attempts FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);var r=p.executeQuery()){if(r.next())attempts=r.getLong(1);}
+        if(attempts+1>=MAX_ANALYSIS_RETRIES){
+            update(writer,"INSERT OR IGNORE INTO analysis_done(revision,chunk) VALUES(?,?)",job.revision,job.chunk);
+            update(writer,"DELETE FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);
+            return;
+        }
         long delay=Math.min(86_400_000L,60_000L*(1L<<Math.min(attempts,10)));
         update(writer,"INSERT OR REPLACE INTO analysis_retry(revision,chunk,attempts,retry_at) VALUES(?,?,?,?)",job.revision,job.chunk,attempts+1,System.currentTimeMillis()+delay);
     }}}

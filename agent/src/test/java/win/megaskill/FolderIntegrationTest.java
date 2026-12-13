@@ -11,6 +11,8 @@ class FolderIntegrationTest {
   Path home=Path.of(System.getProperty("megaskill.test.home",temp.resolve("home").toString()));
   Path root=Files.createDirectories(temp.resolve("library")),project=Files.createDirectories(temp.resolve("project"));
   Path file=Files.writeString(project.resolve("research.md"),"Initial research experiment on semiconductor photonics.");
+  Files.writeString(project.resolve("notes.txt"),"Plain text note on optical modulators.");
+  Files.writeString(project.resolve("metrics.json"),"{\"latency_ms\": 12.4, \"note\": \"json dump\"}");
   Files.writeString(project.resolve("credentials.txt"),"secret marker");
   var settings=new FolderSettings(Files.createDirectories(home),root);
   settings.save(project.toString(),false);
@@ -21,6 +23,10 @@ class FolderIntegrationTest {
    var query=Main.JSON.createObjectNode().put("skill",id).put("query","semiconductor photonics");
    var args=Main.JSON.createObjectNode().put("skill",id).put("path","research.md");
    assertEquals("research.md",Main.JSON.valueToTree(k.call("search_knowledge",query,true)).at("/results/0/path").asText());
+   var docsList=Main.JSON.valueToTree(k.call("list_documents",Main.JSON.createObjectNode().put("skill",id),true)).path("items").toString();
+   assertTrue(docsList.contains("research.md"));
+   assertTrue(docsList.contains("notes.txt"));
+   assertFalse(docsList.contains("metrics.json"));
    assertTrue(Main.JSON.valueToTree(k.call("list_skills",Main.JSON.createObjectNode(),true)).toString().contains(id));
    assertFalse(Main.JSON.valueToTree(k.callRemote("list_skills",Main.JSON.createObjectNode(),true)).toString().contains(id));
    assertThrows(IllegalArgumentException.class,()->k.callRemote("search_knowledge",query,true));

@@ -10,13 +10,19 @@ class LocalModelTest {
   assertEquals(LocalModel.SMALL,LocalModel.choose(8*LocalModel.GB));
   assertEquals(LocalModel.LARGE,LocalModel.choose(32*LocalModel.GB));
   assertNull(LocalModel.parse("NONE\n"));
+  assertNull(LocalModel.parse("NONE [end of text]\n"));
   assertNull(LocalModel.parse("<think>internal reasoning</think>\n**NONE.**\n"));
   assertEquals("New mechanism",LocalModel.parse("CANDIDATE: New mechanism\n"));
+  assertEquals("Faster indexing",LocalModel.parse("CANDIDATE: Faster indexing [end of text]\n"));
   assertEquals("Bounded cache",LocalModel.parse("<think>pondering</think>\n**CANDIDATE:** Bounded cache\n"));
   assertThrows(IllegalArgumentException.class,()->LocalModel.parse("CANDIDATE: "+"x".repeat(1201)));
   assertThrows(IllegalArgumentException.class,()->LocalModel.parse("arbitrary output"));
+  assertEquals(2,LocalModel.threads(4));
+  assertEquals(2,LocalModel.threads(8));
+  assertEquals(4,LocalModel.threads(24));
   assertFalse(LocalModel.prompt("<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
   assertTrue(AnalysisWorker.interesting("A proposed experiment should evaluate the hypothesis."));
+  assertFalse(AnalysisWorker.interesting("## 2. Experimental results and limitations"));
   assertFalse(AnalysisWorker.interesting("A completely ordinary paragraph about the weather."));
  }
  @Test void rejectsZipTraversal()throws Exception{

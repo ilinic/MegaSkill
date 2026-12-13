@@ -149,7 +149,7 @@ final class Knowledge implements AutoCloseable {
       queueReconcile();continue;
      }
      if(p.startsWith(root)&&p.getFileName().toString().equals("SKILL.md")&&ev.kind()!=StandardWatchEventKinds.ENTRY_MODIFY){queueReconcile();continue;}
-     if(accepted(p))queueChanged(p);
+     if(accepted(p,external(p)))queueChanged(p);
      else if(ev.kind()==StandardWatchEventKinds.ENTRY_DELETE&&ext(p).isEmpty())queueReconcile();
     }
     if(!key.reset()){if(watcher==ws)watchCoverage=false;queueReconcile();}
@@ -275,7 +275,7 @@ final class Knowledge implements AutoCloseable {
        }
        dirs.add(entry);
       }else if(Files.isRegularFile(entry,LinkOption.NOFOLLOW_LINKS)){
-       if(accepted(entry))files.add(entry);
+       if(accepted(entry,source))files.add(entry);
       }
      }catch(Exception ignored){}
     }
@@ -437,7 +437,11 @@ final class Knowledge implements AutoCloseable {
  }
 
  private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}
- private boolean accepted(Path p){return TEXT.contains(ext(p))||BINARY.contains(ext(p));}
+ private boolean accepted(Path p,FolderSettings.Source src){
+  String e=ext(p);
+  if(!TEXT.contains(e)&&!BINARY.contains(e))return false;
+  return src==null||src.acceptsExtension(e);
+ }
  private FolderSettings.Source external(Path p){return folders.get().sources().stream().filter(s->p.startsWith(s.path())&&!s.excludes(p)).findFirst().orElse(null);}
  private String relative(Path p){var s=external(p);return s==null?root.relativize(p).toString().replace(File.separatorChar,'/'):s.id()+"/"+s.path().relativize(p).toString().replace(File.separatorChar,'/');}
  void saveSettings(String paths,boolean model)throws Exception{
@@ -446,17 +450,18 @@ final class Knowledge implements AutoCloseable {
  }
  private Path skillRoot(String s)throws IOException{var x=folders.get().get(s);if(x!=null)return x.path();if(s.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("FOLDER_NOT_CONNECTED");return Filesafe.resolve(root,Filesafe.skill(s));}
  private Path doc(String s,String p)throws IOException{var x=folders.get().get(s);if(x!=null){Path f=Filesafe.resolve(x.path(),p);if(x.excludes(f)||!FolderSettings.allowed(x.path().relativize(f)))throw new IllegalArgumentException("Excluded path");return f;}return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
- private boolean visible(Path p){try{var x=external(p);if(x!=null)return FolderSettings.safeFile(x,p)&&accepted(p);return p.startsWith(root)&&Filesafe.resolve(root,relative(p)).equals(p)&&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS);}catch(Exception e){return false;}}
+ private boolean visible(Path p){try{var x=external(p);if(x!=null)return FolderSettings.safeFile(x,p)&&accepted(p,x);return p.startsWith(root)&&Filesafe.resolve(root,relative(p)).equals(p)&&Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS);}catch(Exception e){return false;}}
  private String extract(Path p)throws Exception{
   if(Files.size(p)>128L*1024*1024)throw new IllegalArgumentException("Individual document exceeds 128 MiB safety limit; split it");
   if(TEXT.contains(ext(p))&& !Set.of("html","htm").contains(ext(p))){
+   if(!accepted(p,external(p)))throw new IllegalArgumentException("Unsupported file type");
    if(Files.size(p)>MAX_TEXT*4L)throw new IllegalArgumentException("Document too large; split it");
    String t;
    try{t=Files.readString(p);}catch(java.nio.charset.CharacterCodingException e){t=tika(p);} // legacy encodings such as Windows-1251: Tika detects the charset
    if(t.startsWith("\uFEFF"))t=t.substring(1);
    if(t.length()>=MAX_TEXT)throw new IllegalArgumentException("Extracted text too large; split document");return t;
   }
-  if(!accepted(p))throw new IllegalArgumentException("Unsupported file type");
+  if(!accepted(p,external(p)))throw new IllegalArgumentException("Unsupported file type");
   String t=tika(p);
   if(t.length()>=MAX_TEXT)throw new IllegalArgumentException("Extracted text too large; split document");return t;
  }
@@ -488,7 +493,7 @@ final class Knowledge implements AutoCloseable {
  }
  private ProcessResult scanFile(Path p,FolderSettings.Source source,boolean full,BooleanSupplier preemptCheck)throws Exception{
   if(closing)throw new CancellationException();
-  if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p)||!visible(p))return ProcessResult.UNCHANGED;
+  if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p,source)||!visible(p))return ProcessResult.UNCHANGED;
   String id=relative(p),s=id.substring(0,id.indexOf('/'));
   try{Filesafe.skill(s);if(source==null&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))return ProcessResult.UNCHANGED;if(source!=null&&!s.equals(source.id()))return ProcessResult.UNCHANGED;}catch(Exception e){return ProcessResult.UNCHANGED;}
   long size,mtime;Document st;
@@ -657,12 +662,13 @@ final class Knowledge implements AutoCloseable {
    if(page.isEmpty())return;
    for(var row:page){
     after=row.id();
+    boolean extRow=row.skill().startsWith(FolderSettings.PREFIX);
     Path file;
-    try{if(row.skill().startsWith(FolderSettings.PREFIX)){var source=folders.get().get(row.skill());if(source==null||!Files.isDirectory(source.path()))continue;}file=doc(row.skill(),row.path());}catch(IllegalArgumentException invalid){continue;}
-    if(!Files.notExists(file,LinkOption.NOFOLLOW_LINKS))continue;
+    try{if(extRow){var source=folders.get().get(row.skill());if(source==null||!Files.isDirectory(source.path()))continue;}file=doc(row.skill(),row.path());}catch(IllegalArgumentException invalid){continue;}
+    if(extRow?!Files.notExists(file,LinkOption.NOFOLLOW_LINKS)&&visible(file):!Files.notExists(file,LinkOption.NOFOLLOW_LINKS))continue;
     long wait=PerfLog.now();
     synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
-     if(Files.notExists(file,LinkOption.NOFOLLOW_LINKS))history.delete(row.skill(),row.path(),"filesystem");
+     if(extRow?(Files.notExists(file,LinkOption.NOFOLLOW_LINKS)||!visible(file)):Files.notExists(file,LinkOption.NOFOLLOW_LINKS))history.delete(row.skill(),row.path(),"filesystem");
     }}
    }
   }

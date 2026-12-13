@@ -39,4 +39,20 @@ class AnalysisQueueTest {
    assertTrue(events.at("/items/0/note").asText().contains("Possible related candidate IDs"));
   }
  }
+ @Test void stopsRetryingAfterMaxAttempts()throws Exception{
+  Path lib=Files.createDirectories(temp.resolve("lib2")),home=Files.createDirectories(temp.resolve("home2"));
+  Path file=Files.writeString(lib.resolve("doc.md"),"A proposed hypothesis with bad output.");
+  try(var h=new History(home,lib,String::length)){
+   String body=Files.readString(file);
+   h.record("lab","doc.md",Filesafe.sha(body),body,Files.readAttributes(file,BasicFileAttributes.class),"scan","filesystem",null,true);
+   var job=h.nextAnalysis(java.util.List.of());
+   assertNotNull(job);
+   for(int i=0;i<History.MAX_ANALYSIS_RETRIES;i++)h.deferAnalysis(job);
+   assertNull(h.nextAnalysis(java.util.List.of()));
+   try(var c=h.open();var p=History.sql(c,"SELECT count(*) FROM analysis_retry");var r=p.executeQuery()){
+    assertTrue(r.next());
+    assertEquals(0,r.getInt(1));
+   }
+  }
+ }
 }
