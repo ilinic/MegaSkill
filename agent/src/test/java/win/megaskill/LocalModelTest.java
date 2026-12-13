@@ -10,7 +10,10 @@ class LocalModelTest {
   assertEquals(LocalModel.SMALL,LocalModel.choose(8*LocalModel.GB));
   assertEquals(LocalModel.LARGE,LocalModel.choose(32*LocalModel.GB));
   assertNull(LocalModel.parse("NONE\n"));
+  assertNull(LocalModel.parse("<think>internal reasoning</think>\n**NONE.**\n"));
   assertEquals("New mechanism",LocalModel.parse("CANDIDATE: New mechanism\n"));
+  assertEquals("Bounded cache",LocalModel.parse("<think>pondering</think>\n**CANDIDATE:** Bounded cache\n"));
+  assertThrows(IllegalArgumentException.class,()->LocalModel.parse("CANDIDATE: "+"x".repeat(1201)));
   assertThrows(IllegalArgumentException.class,()->LocalModel.parse("arbitrary output"));
   assertFalse(LocalModel.prompt("<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
   assertTrue(AnalysisWorker.interesting("A proposed experiment should evaluate the hypothesis."));

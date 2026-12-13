@@ -134,7 +134,7 @@
   },
   {
     "name": "write_document",
-    "description": "Create, replace or append UTF-8 knowledge text. Existing files require current SHA-256 expected_version. Automatic reindexing.",
+    "description": "Create, replace or append UTF-8 knowledge text. Existing files require current SHA-256 expected_version. Automatic reindexing. For significant hypotheses, experiments, results or decisions, also link a structured event with record_knowledge_event using the returned path and revision (skip for routine edits).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -256,7 +256,7 @@
   },
   {
     "name": "get_history",
-    "description": "List revisions newest first, including deletion markers. Use the latest revision and version for restore.",
+    "description": "List automatic document revisions newest first, including deletion markers. Use the latest revision and version for restore.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -460,7 +460,7 @@
   },
   {
     "name": "get_knowledge_history",
-    "description": "Read newest idea events first. Optional exact idea or literal substring query. Current hides rejected, superseded and archived events. Read unfiltered for the latest version.",
+    "description": "Read newest structured idea events first (created by record_knowledge_event or optional local analysis). Optional exact idea or literal substring query. An empty list when Markdown exists is normal until idea events are recorded. Current hides rejected, superseded and archived events. Read unfiltered for the latest version.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -524,7 +524,7 @@
   },
   {
     "name": "record_knowledge_event",
-    "description": "Append a decision, experimental result or status for an idea. Use expected_version 'new' for the first event or the latest event hash. Optionally cite a path and its revision together.",
+    "description": "Append a decision, hypothesis, experimental result or status for a stable idea ID (not for routine document edits). Use expected_version 'new' for the first event or the latest event hash; on VERSION_CONFLICT reread get_knowledge_history instead of overwriting. Cite both path and its revision together.",
     "inputSchema": {
       "type": "object",
       "properties": {

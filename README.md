@@ -98,7 +98,7 @@ See [gateway deployment instructions](gateway/README.md). After deploy, sign in 
 
 ## Tools
 
-History tools include get_history, get_version, compare_versions, search_at_date, restore_version, get_knowledge_history and record_knowledge_event. See the [history guide](docs/HISTORY.md) for examples, backup, privacy and limitations. The first scan establishes a baseline. Earlier revisions cannot be inferred from file dates.
+History tools include get_history, get_version, compare_versions, search_at_date, restore_version, get_knowledge_history and record_knowledge_event. See the [history guide](docs/HISTORY.md) for examples, backup, privacy and limitations. The first scan establishes a baseline. Earlier revisions cannot be inferred from file dates. `get_history` tracks automatic document revisions, whereas `get_knowledge_history` and `record_knowledge_event` manage an explicit timeline of idea statuses (link significant hypotheses, experiments or decisions written with `write_document` by citing the returned `path` and `revision`; skip routine edits).
 
 Other tools include list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. All returned paths are relative to the skill folder, exactly as tools accept them. Search returns path, hash, UTF-16 character offset in extracted text (not PDF page number) and `matched_by` (semantic and/or keyword). Queries longer than the 512-token model window are truncated for the semantic part. Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
 

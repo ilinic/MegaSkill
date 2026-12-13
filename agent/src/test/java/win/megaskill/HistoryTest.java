@@ -85,4 +85,58 @@ class HistoryTest {
         assertThrows(java.sql.SQLException.class,()->add("demo","a.md","new"));
         assertEquals(first,h.head("demo","a.md"));assertEquals(1,count("chunks"));
     }
+
+    @Test void structuredEventsLifecycleConflictStatusesAndToolDiscovery()throws Exception {
+        // Verify MCP tools/list exposes all 16 tools including structured knowledge event descriptions.
+        var listResp=node(Main.rpc(Main.JSON.readTree("{\"id\":1,\"method\":\"tools/list\"}"),(n,a)->Map.of()));
+        var tools=listResp.path("result").path("tools");
+        assertEquals(16,tools.size());
+        Set<String> toolNames=new HashSet<>();
+        tools.forEach(t->toolNames.add(t.path("name").asText()));
+        assertTrue(toolNames.containsAll(List.of("get_history","get_knowledge_history","record_knowledge_event","write_document")));
+
+        // Write document revisions and link structured knowledge events through statuses.
+        var r1=add("demo","notes/ideas.md","Hypothesis MS-100: bounded batching avoids drift.");
+        var r2=add("demo","notes/ideas.md","Experiment MS-100: cosine >= 0.997 on bounded lengths.");
+
+        var e1=node(h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","hypothesis","note","Bounded padding keeps quantized cosine >= 0.995.",
+            "path","notes/ideas.md","revision",r1.id(),"expected_version","new"))));
+        // Duplicate "new" must raise VERSION_CONFLICT.
+        var conflict=assertThrows(IllegalArgumentException.class,()->h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","experiment","note","Concurrent overwrite",
+            "expected_version","new"))));
+        assertTrue(conflict.getMessage().startsWith("VERSION_CONFLICT"));
+
+        var e2=node(h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","experiment","note","Tested across batches 2..32.",
+            "path","notes/ideas.md","revision",r2.id(),"expected_version",e1.path("version").asText()))));
+        var e3=node(h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","partial","note","Equal-length batches exact; band 3 wide ratios drift.",
+            "expected_version",e2.path("version").asText()))));
+        var e4=node(h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","verified","note","Confirmed with per-band drift isolation.",
+            "path","notes/ideas.md","revision",r2.id(),"expected_version",e3.path("version").asText()))));
+        var e5=node(h.addEvent("demo",node(Map.of(
+            "idea","MS-100","status","decision","note","Adopt bounded padding + per-band backoff.",
+            "expected_version",e4.path("version").asText()))));
+
+        var all=node(h.events("demo",node(Map.of("idea","MS-100","mode","all"))));
+        assertEquals(5,all.path("items").size());
+        assertEquals("decision",all.at("/items/0/status").asText());
+        assertEquals(e4.path("observed_at").asText(),all.at("/items/0/last_verified_at").asText());
+
+        var atExp=node(h.events("demo",node(Map.of("idea","MS-100","at",e2.path("observed_at").asText()))));
+        assertEquals(2,atExp.path("items").size());
+        assertEquals("experiment",atExp.at("/items/0/status").asText());
+
+        var research=node(h.events("demo",node(Map.of("idea","MS-100","mode","research"))));
+        assertEquals(4,research.path("items").size());
+
+        // Transition to obsolete/archived hides from mode=current while preserving document history.
+        h.addEvent("demo",node(Map.of("idea","MS-100","status","archived","note","Superseded by v2.",
+            "expected_version",e5.path("version").asText())));
+        assertEquals(0,node(h.events("demo",node(Map.of("idea","MS-100","mode","current")))).path("items").size());
+        assertEquals(2,node(h.list("demo","notes/ideas.md",node(Map.of()))).path("items").size());
+    }
 }

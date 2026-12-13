@@ -31,9 +31,16 @@ An idea is a stable, case-sensitive name within a skill. Use record_knowledge_ev
 {"skill":"lab","idea":"H-1","status":"hypothesis","note":"A shorter exposure may preserve detail.","expected_version":"new"}
 ~~~
 
-Read get_knowledge_history with `{"skill":"lab","idea":"H-1"}` before adding the next event. Use the latest event hash as expected_version. Append a note explaining the evidence for the new status. The previous field links to the prior event. last_verified_at reports the most recent explicit verification as of each event. The agent does not infer that a newer document proves or refutes a claim.
+Read get_knowledge_history with `{"skill":"lab","idea":"H-1"}` before adding the next event. Use the latest event hash as expected_version; if `VERSION_CONFLICT` occurs, reread `get_knowledge_history` and merge rather than overwriting concurrent events. Append a note explaining the evidence for the new status. The previous field links to the prior event. last_verified_at reports the most recent explicit verification as of each event. The agent does not infer that a newer document proves or refutes a claim. An empty `get_knowledge_history` list when Markdown files already exist is normal until `record_knowledge_event` (or optional local analysis) records events; `get_history` tracks document revisions independently.
 
 Available statuses are hypothesis, experiment, partial, verified, rejected, decision, obsolete and archived. Modes apply to idea events. The default all returns the full timeline. current returns latest events excluding rejected, obsolete and archived. historical returns superseded or retired events. research includes hypotheses, experiments, partial, verified and rejected results. Optional filters include at, status, idea and a case-sensitive literal query over idea and note. Read unfiltered by status or mode for the latest write token. Use offset and limit for pagination.
+
+Recommended `SKILL.md` pattern (e.g., for research skills such as `megascholar`):
+```markdown
+- Save detailed hypotheses, experiments, results or architectural decisions in Markdown (`write_document`), then link a structured event via `record_knowledge_event` using a stable `idea` ID (such as `MS-001`) and the returned `path` and `revision`.
+- Skip `record_knowledge_event` for routine or minor edits.
+- Check `get_knowledge_history` before updating an idea status so `expected_version` stays current.
+```
 
 ## Persistence and scope
 
