@@ -10,7 +10,7 @@ In the MegaSkill tray window, paste one absolute folder path per line (Windows C
 - Candidate events include a source revision and are recorded as hypotheses requiring review, never as automatically verified discoveries. Where cached embeddings exist, up to three similar recent automatic candidates are linked as possible relationships, not merged or promoted. Manual idea events and status decisions are preserved.
 - Model provisioning and output handling are experimental. The full 4B model's first-run download and inference on the owner's production machine have not been tested by the CI suite. Use the tray checkbox tooltip for local analysis status. On unsupported platforms or failed downloads, ordinary indexing remains available.
 
-Tests: `mvn -B -f agent/pom.xml test`; real embedding integration tests: add `-Dmegaskill.integration=true`. CI runs tests, not packaging. The existing setup.bat remains the local update/build/start entry point.
+Tests: `mvn -B -f agent/pom.xml test`; real embedding integration tests: add `-Dmegaskill.integration=true` (and optional read-only `-Dmegaskill.model.cache=<models dir>`). CI runs tests, not packaging. The existing setup.bat remains the local update/build/start entry point.
 
 The account window displays a fixed password mask when a saved credential exists. The actual credential is not loaded into the editable field. Connect with the untouched mask reconnects using the saved credential; select all and paste to replace it.
 
