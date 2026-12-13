@@ -2,13 +2,17 @@ package win.megaskill;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 class IndexErrorPrivacyTest {
- @Test void connectedFolderErrorIsRedactedForRemoteStatus(){
-  String local="Index error: folder-private-a1b2/project/note.pdf (SQLException)";
-  assertEquals("Connected folder indexing error",Knowledge.publicIndexError(local));
-  assertFalse(Knowledge.publicIndexError(local).contains("note.pdf"));
+ @Test void backgroundFileFailuresDoNotChangeTrayPresentation(){
+  var status=Main.JSON.createObjectNode().put("indexed_files",42).put("indexing",false)
+      .put("watching",true).put("errors",2).put("last_error","private/file.pdf");
+  assertEquals("Ready",DesktopTray.indexState(status));
+  assertEquals("42 files, watching for changes",DesktopTray.indexSummary(status));
+  status.put("indexing",true);
+  assertEquals("Indexing",DesktopTray.indexState(status));
+  assertEquals("42 files, indexing...",DesktopTray.indexSummary(status));
  }
- @Test void managedSkillErrorRemainsUnchanged(){
-  String msg="Index error: research/knowledge/note.pdf (IOException)";
-  assertEquals(msg,Knowledge.publicIndexError(msg));
+ @Test void missingWatcherIsNotReportedAsWatching(){
+  var status=Main.JSON.createObjectNode().put("indexed_files",42).put("indexing",false).put("watching",false);
+  assertEquals("42 files, idle",DesktopTray.indexSummary(status));
  }
 }

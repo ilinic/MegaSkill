@@ -239,21 +239,22 @@ final class DesktopTray implements AutoCloseable {
  // ---- status ------------------------------------------------------------------------------------------
  private String connection(){Relay active=relay;return offline?"Local only":active==null?"Not connected":active.state();}
  private JsonNode indexStatus(){Knowledge k=knowledge;return k==null?Main.JSON.createObjectNode():Main.JSON.valueToTree(Main.invoke(k,"get_status",Main.JSON.createObjectNode(),true));}
+ static String indexState(JsonNode status){return status.path("indexing").asBoolean()?"Indexing":"Ready";}
+ static String indexSummary(JsonNode status){return status.path("indexed_files").asInt()+" files, "+(status.path("indexing").asBoolean()?"indexing...":status.path("watching").asBoolean()?"watching for changes":"idle");}
  private void refresh(){
   if(closed)return;
   JsonNode s=indexStatus();
   String conn=connection();
-  int errors=s.path("errors").asInt();
-  String state=knowledge==null?Embedder.progress():s.path("indexing").asBoolean()?"Indexing":errors>0?"Index errors":"Ready";
+  String state=knowledge==null?Embedder.progress():indexState(s);
   String value=state+" | "+conn;
   if(!value.equals(shown)){
    shown=value;icon.setToolTip("MegaSkill - "+value);
-   icon.setImage(image(errors>0||conn.startsWith("Credential refused")?RED:state.equals("Ready")&&(conn.equals("Connected")||offline)?GREEN:AMBER));
+   icon.setImage(image(conn.startsWith("Credential refused")?RED:state.equals("Ready")&&(conn.equals("Connected")||offline)?GREEN:AMBER));
   }
   if(window==null)return;
   modelValue.setText(knowledge==null?Embedder.progress():"Ready (multilingual-e5-small, on this computer)");
   if(knowledge!=null&&localModel!=null)localModel.setToolTipText(knowledge.analysis.status());
-  indexValue.setText(knowledge==null?"Waiting for the model":s.path("indexed_files").asInt()+" files, "+(s.path("indexing").asBoolean()?"indexing...":"up to date, watching for changes")+(errors>0?" | "+errors+" error(s): "+s.path("last_error").asText():""));
+  indexValue.setText(knowledge==null?"Waiting for the model":indexSummary(s));
   accountValue.setText(switch(conn){
    case "Local only"->"Local only (started with --offline)";
    case "Not connected"->"Not connected: paste a device credential below";

@@ -246,7 +246,7 @@
   },
   {
     "name": "get_status",
-    "description": "Report indexing state and errors.",
+    "description": "Report indexing progress and service status.",
     "inputSchema": {
       "type": "object",
       "properties": {},

@@ -34,7 +34,7 @@ class KnowledgeIntegrationTest {
   long t0=System.currentTimeMillis();
   try(Knowledge k=new Knowledge(root,home)){
    awaitScan(k,t0);
-   assertEquals(0,call(k,"get_status","{}").path("errors").asInt(),"no index errors, including Windows-1251 text");
+   assertEquals(0,k.indexErrorCount(),"no index errors, including Windows-1251 text");
    // The folder watcher indexes a new file without any explicit scan request (fallback scan is 10 minutes away).
    assertTrue(call(k,"get_status","{}").path("watching").asBoolean());
    long tw=System.currentTimeMillis();
@@ -88,10 +88,16 @@ class KnowledgeIntegrationTest {
    long t6=System.currentTimeMillis();k.requestScan(false);awaitScan(k,t6);
    long t7=System.currentTimeMillis();k.requestScan(false);awaitScan(k,t7);
    JsonNode st=call(k,"get_status","{}");
-   assertTrue(st.path("errors").asInt()>=1&&st.path("last_error").asText().contains("broken.pdf"),st.toString());
+   assertTrue(k.indexErrorCount()>=1,"failed document remains in internal scan diagnostics");
+   assertFalse(st.has("errors"));assertFalse(st.has("last_error"));
+   var remote=Main.JSON.valueToTree(k.callRemote("get_status",Main.JSON.createObjectNode(),true));
+   assertFalse(remote.has("errors"));assertFalse(remote.has("last_error"));
+   var search=call(k,"search_knowledge","{\"skill\":\"demo\",\"query\":\"caldera lake\"}");
+   assertFalse(search.has("index_errors"));assertFalse(search.has("error"));
+   assertTrue(paths(search).contains("knowledge/rivers.txt"));
    Files.delete(skill.resolve("knowledge/broken.pdf"));
    long t8=System.currentTimeMillis();k.requestScan(false);awaitScan(k,t8);
-   assertEquals(0,call(k,"get_status","{}").path("errors").asInt(),"deleted broken file clears its error");
+   assertEquals(0,k.indexErrorCount(),"deleted broken file clears its error");
   }
   // Restart: the persisted index answers before any rescan changes it.
   try(Knowledge k=new Knowledge(root,home)){

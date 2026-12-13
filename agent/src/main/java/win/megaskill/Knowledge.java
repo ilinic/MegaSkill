@@ -55,7 +55,8 @@ final class Knowledge implements AutoCloseable {
  private volatile long lastFullScan;
  private volatile boolean fullRequested;
  private volatile int errors;
- private volatile String lastError="";
+ // Internal scan counter for diagnostics only; not part of the MCP response.
+ int indexErrorCount(){return errors;}
  Knowledge(Path root,Path home)throws Exception{
   Files.createDirectories(root);Files.createDirectories(home);this.root=root.toRealPath();
   folders=new FolderSettings(home,this.root);
@@ -216,16 +217,14 @@ final class Knowledge implements AutoCloseable {
  void requestScan(){requestScan(false);}
  /** full=true re-hashes every file (exact check for edits that keep size and timestamp). */
  void requestScan(boolean full){if(full)fullRequested=true;if(closing||!queued.compareAndSet(false,true))return;try{worker.execute(()->{queued.set(false);scanSafely();});}catch(RejectedExecutionException e){queued.set(false);}}
- private void scanSafely(){scanning=true;errors=0;lastError="";
+ private void scanSafely(){scanning=true;errors=0;
   long started=System.currentTimeMillis();boolean full=fullRequested||started-lastFullScan>=FULL_SCAN_MS;fullRequested=false;
   try(var trace=PerfLog.background(full?"index.full":"index.fast","");var span=PerfLog.span("index.scan")){scan(full);if(!closing){lastScan=System.currentTimeMillis();lastReconcile=lastScan;if(full)lastFullScan=started;}span.count(errors);}catch(CancellationException e){/* shutting down */}catch(Exception e){error("Scan failed: "+e.getClass().getSimpleName(),e);}
   finally{scanning=false;}
  }
- // Connected-folder paths and failure details must not cross the remote MCP boundary.
- static String publicIndexError(String msg){return msg.startsWith("Index error: folder-")?"Connected folder indexing error":msg;}
  private void error(String msg){error(msg,null);}
  private void error(String msg,Exception cause){
-  errors++;lastError=publicIndexError(msg);
+  errors++;
   // agent.log is local only. Preserve the file ID and diagnostic class locally,
   // but don't dump arbitrary parser messages or extracted document content.
   System.err.println(msg);
@@ -451,7 +450,7 @@ final class Knowledge implements AutoCloseable {
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("errors",errors),Map.entry("last_error",lastError),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -551,7 +550,7 @@ final class Knowledge implements AutoCloseable {
     Document d=s.storedFields().document(hit.getKey());
     results.add(Map.of("path",inSkill(d.get("source"),skill),"version",d.get("version"),"revision",d.getField("revision").numericValue(),"observed_at",d.get("observed_at"),"offset",d.getField("offset").numericValue(),"text",d.get("text"),"rrf_score",hit.getValue(),"matched_by",matched.get(hit.getKey())));
    }
-   span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning,"index_errors",errors);
+   span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning);
    }
   }finally{manager.release(s);}
  }
