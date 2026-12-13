@@ -17,8 +17,8 @@ final class Embedder implements AutoCloseable {
  private final InferenceGate gate=new InferenceGate();
  private final AdaptiveBatch adaptive;
  private final long padId;
- private final Set<Integer> validated=new HashSet<>(); // used only under the gate
- private long batchRuns;
+ private final Set<Integer> validated=java.util.concurrent.ConcurrentHashMap.newKeySet();
+ private final java.util.concurrent.atomic.AtomicLong batchRuns=new java.util.concurrent.atomic.AtomicLong();
  Embedder(Path home)throws Exception{
   Path dir=home.resolve("models/e5-small-"+REV);Files.createDirectories(dir);
   Path tok=download(dir,"tokenizer.json","tokenizer.json","0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39");
@@ -116,27 +116,37 @@ final class Embedder implements AutoCloseable {
    Encoded encoded=encode(input,0);span.count(encoded.ids.length);return infer(List.of(encoded)).getFirst();
   }finally{gate.leave();}
  }
- private List<float[]> backgroundRun(List<Encoded> batch)throws Exception{
+ private record BatchRun(List<float[]> vectors,long elapsed){}
+ private BatchRun backgroundInference(List<Encoded> batch)throws Exception{
   long waiting=PerfLog.now();gate.enter(false);
   try(var span=PerfLog.lockSpan("onnx.background.batch",waiting)){
    span.count(batch.size());
    long began=PerfLog.now();
    List<float[]> result=infer(batch);long elapsed=PerfLog.elapsed(began);
-   if(batch.size()>1&&(!validated.contains(batch.size())||++batchRuns%128==0)){
-    // On real data only: guard quantized-model padding/batch numerical drift.
-    // These extra single calls are not included in the throughput estimate.
-    try(var validation=PerfLog.span("onnx.batch.validate")){
-     if(!compatible(infer(List.of(batch.getFirst())).getFirst(),result.getFirst())||
-        !compatible(infer(List.of(batch.getLast())).getFirst(),result.getLast()))
-      throw new IllegalStateException("Batch embedding drift");
-     validated.add(batch.size());
-    }
-   }
-   int max=batch.stream().mapToInt(x->x.ids.length).max().orElse(1);
-   long tokens=batch.stream().mapToLong(x->x.ids.length).sum();
-   PerfLog.event("onnx.batch.throughput",0,elapsed,tokens,batch.size(),max,"ok");
-   return result;
+   return new BatchRun(result,elapsed);
   }finally{gate.leave();}
+ }
+ private BatchRun backgroundRun(List<Encoded> batch,java.util.function.BooleanSupplier cancelled)throws Exception{
+  BatchRun run=backgroundInference(batch);
+  int max=batch.stream().mapToInt(x->x.ids.length).max().orElse(1);
+  int band=max<=64?0:max<=128?1:max<=256?2:3;
+  int key=batch.size()*4+band;
+  if(batch.size()>1&&(!validated.contains(key)||batchRuns.incrementAndGet()%128==0)){
+   // Re-enter the priority gate separately for each check: a query can run
+   // between the batch and either reference inference.
+   try(var validation=PerfLog.span("onnx.batch.validate")){
+    if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+    var first=backgroundInference(List.of(batch.getFirst())).vectors.getFirst();
+    if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+    var last=backgroundInference(List.of(batch.getLast())).vectors.getFirst();
+    if(!compatible(first,run.vectors.getFirst())||!compatible(last,run.vectors.getLast()))
+     throw new IllegalStateException("Batch embedding drift");
+    validated.add(key);
+   }
+  }
+  long tokens=batch.stream().mapToLong(x->x.ids.length).sum();
+  PerfLog.event("onnx.batch.throughput",0,run.elapsed,tokens,batch.size(),max,"ok");
+  return run;
  }
  /** Caller supplies a bounded window of real cache misses. Length-sort only within it;
   * restore original order. No waiting to fill a batch, no synthetic workloads. */
@@ -162,20 +172,21 @@ final class Embedder implements AutoCloseable {
    List<Encoded> batch=enc.subList(i,end);
    int max=batch.getLast().ids.length;
    long tokens=batch.stream().mapToLong(x->x.ids.length).sum();
-   long began=PerfLog.now();
-   List<float[]> vectors;
+   List<float[]> vectors;long elapsed;
    try{
-    vectors=backgroundRun(batch);
-   }catch(Exception failure){
+    var run=backgroundRun(batch,cancelled);vectors=run.vectors;elapsed=run.elapsed;
+   }catch(java.util.concurrent.CancellationException cancelledWork){throw cancelledWork;}
+   catch(Exception failure){
     if(batch.size()==1)throw failure;
     adaptive.disable();
     PerfLog.event("onnx.batch.fallback",0,0,batch.size(),0,0,failure.getClass().getSimpleName());
     System.err.println("Embedding batching disabled; falling back to individual inference ("+failure.getClass().getSimpleName()+")");
-    vectors=new ArrayList<>(batch.size());
-    for(Encoded x:batch){if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();vectors.add(backgroundRun(List.of(x)).getFirst());}
+    vectors=new ArrayList<>(batch.size());elapsed=0;
+    for(Encoded x:batch){if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();var single=backgroundRun(List.of(x),cancelled);vectors.add(single.vectors.getFirst());elapsed+=single.elapsed;}
    }
-   // Wall time includes queue/validation as a conservative estimate of useful throughput.
-   adaptive.observe(max,selected,batch.size(),tokens,PerfLog.elapsed(began));
+   // Compare actual inference/pooling time, not queue delays or one-off validation.
+   // Foreground wait is independently fed back into the controller.
+   adaptive.observe(max,selected,batch.size(),tokens,elapsed);
    for(int j=0;j<batch.size();j++)result[batch.get(j).position]=vectors.get(j);
    i=end;
   }

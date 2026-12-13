@@ -64,7 +64,8 @@ final class AdaptiveBatch {
   Band b=bands[band(length)];int cap=cap(length);
   if(b.size>cap){b.size=cap;b.accepted=Math.min(b.accepted,cap);b.trial=false;b.baseline=0;b.clear();}
   if(pressured){
-   b.size=Math.max(1,b.size/2);b.accepted=b.size;b.trial=false;b.baseline=0;b.cooldown=COOLDOWN;b.clear();
+   int old=b.size;b.size=Math.max(1,b.size/2);
+   if(old!=b.size)PerfLog.event("onnx.adaptive.change",0,0,b.size,old,length,"resource_or_wait_pressure");b.accepted=b.size;b.trial=false;b.baseline=0;b.cooldown=COOLDOWN;b.clear();
   }
   return b.size;
  }
@@ -75,7 +76,8 @@ final class AdaptiveBatch {
   Band b=bands[band(length)];
   if(selected!=b.size)return;
   if(nanos>TARGET_NS&&items>1){
-   b.size=Math.max(1,b.size/2);b.accepted=b.size;b.trial=false;b.baseline=0;b.cooldown=COOLDOWN;b.clear();return;
+   int old=b.size;b.size=Math.max(1,b.size/2);b.accepted=b.size;b.trial=false;b.baseline=0;b.cooldown=COOLDOWN;b.clear();
+   PerfLog.event("onnx.adaptive.change",0,0,b.size,old,length,"slow_batch");return;
   }
   if(items!=selected)return;
   b.tokens+=tokens;b.nanos+=nanos;b.samples++;
@@ -83,7 +85,8 @@ final class AdaptiveBatch {
   double rate=(double)b.tokens/Math.max(1,b.nanos);b.clear();
   if(b.trial){
    if(rate<b.baseline*1.05){
-    b.size=b.previous;b.accepted=b.previous;b.cooldown=COOLDOWN;
+    int old=b.size;b.size=b.previous;b.accepted=b.previous;b.cooldown=COOLDOWN;
+    PerfLog.event("onnx.adaptive.change",0,0,b.size,old,length,"throughput_regression");
     b.trial=false;b.baseline=0;return;
    }
    b.accepted=b.size;b.trial=false;
@@ -92,6 +95,7 @@ final class AdaptiveBatch {
   if(b.cooldown>0){b.cooldown=Math.max(0,b.cooldown-SAMPLES);return;}
   if(b.size<cap(length)){
    b.previous=b.size;b.size=Math.min(cap(length),b.size*2);b.trial=true;
+   PerfLog.event("onnx.adaptive.change",0,0,b.size,b.previous,length,"trial");
   }
  }
  synchronized Map<String,Object> status(){
