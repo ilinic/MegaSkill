@@ -290,8 +290,7 @@ final class DesktopTray implements AutoCloseable {
  private void openIndexErrors(){
   Path report=home.resolve("index-errors.log");
   if(!Files.isRegularFile(report)){showMessage("Indexing error log is not available yet. It is created during indexing.",true);return;}
-  try{if(System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win"))new ProcessBuilder("notepad.exe",report.toString()).start();else Desktop.getDesktop().open(report.toFile());}
-  catch(Exception e){showMessage("Cannot open "+report,true);}
+  openPath(report);
  }
  private void openPath(Path p){try{Desktop.getDesktop().open(p.toFile());}catch(Exception e){showMessage("Cannot open "+p,true);}}
  @Override public synchronized void close(){
