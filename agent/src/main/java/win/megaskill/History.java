@@ -483,18 +483,22 @@ final class History implements AutoCloseable {
     private static String buildSample(List<String> bodies) {
         if(bodies.isEmpty())return "";
         List<String> headings=new ArrayList<>();
+        int headingChars=0;
         StringBuilder head=new StringBuilder();
         for(String b:bodies) {
             if(b==null)continue;
             for(String line:b.split("\\R")) {
                 String s=line.strip();
-                if(s.startsWith("#")&&s.length()<=120&&headings.size()<10)headings.add(s);
+                if(s.startsWith("#")&&s.length()<=80&&headings.size()<6&&headingChars+s.length()<=350) {
+                    headings.add(s);
+                    headingChars+=s.length();
+                }
             }
-            if(head.length()<2200)head.append(b);
+            if(head.length()<750)head.append(b);
         }
-        String headText=head.length()>2200?head.substring(0,2200):head.toString();
+        String headText=head.length()>750?head.substring(0,750):head.toString();
         String tail=bodies.size()>1?bodies.getLast():"";
-        if(tail.length()>800)tail=tail.substring(tail.length()-800);
+        if(tail.length()>200)tail=tail.substring(tail.length()-200);
         StringBuilder out=new StringBuilder();
         if(!headings.isEmpty())out.append("Headings:\n").append(String.join("\n",headings)).append("\n\n");
         out.append(headText);

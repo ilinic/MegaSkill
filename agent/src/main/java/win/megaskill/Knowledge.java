@@ -567,7 +567,7 @@ final class Knowledge implements AutoCloseable {
    }
   }
   History.DocumentCard card=head==null?null:history.documentCard(head.document());
-  int cardVer=card==null?0:card.cardVersion();
+  int cardVer=card==null?1:card.cardVersion()+1;
   if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id)) && indexedCardVersion(id)==cardVer){
    if(statCurrent)return ProcessResult.UNCHANGED;
    long wait=PerfLog.now();
@@ -586,7 +586,7 @@ final class Knowledge implements AutoCloseable {
     head=capture(skill,p,hash,text,"scan","filesystem",null);
    }}
    card=history.documentCard(head.document());
-   cardVer=card==null?0:card.cardVersion();
+   cardVer=card==null?1:card.cardVersion()+1;
   }
   String docType=card!=null?card.docType():History.inferHeuristicType(path);
   List<Document> block=new ArrayList<>();
@@ -847,7 +847,7 @@ final class Knowledge implements AutoCloseable {
       .add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER)
       .add(new TermQuery(new Term("kind",kind)),BooleanClause.Occur.FILTER);
   if(docType!=null&&!docType.isBlank())b.add(new TermQuery(new Term("doc_type",docType)),BooleanClause.Occur.FILTER);
-  if(!includeSuperseded)b.add(new TermQuery(new Term("superseded","0")),BooleanClause.Occur.FILTER);
+  if(!includeSuperseded)b.add(new TermQuery(new Term("superseded","1")),BooleanClause.Occur.MUST_NOT);
   if(pathPrefix!=null&&!pathPrefix.isBlank()){
    String norm=pathPrefix.strip().replace('\\','/');
    while(norm.startsWith("/"))norm=norm.substring(1);
