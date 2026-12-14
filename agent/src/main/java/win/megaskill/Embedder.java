@@ -19,6 +19,7 @@ final class Embedder implements AutoCloseable {
  private final OrtSession session;
  private final HuggingFaceTokenizer tokenizer;
  private final InferenceGate gate=new InferenceGate();
+ private final Object tokenizerLock=new Object();
  private final AdaptiveBatch adaptive;
  private final long padId;
  private final int intraOpThreads;
@@ -100,16 +101,24 @@ final class Embedder implements AutoCloseable {
 
  private record Encoded(int position,long[] ids,long[] mask){}
  private Encoded encode(String input,int position){
-  Encoding e=tokenizer.encode(input);return new Encoded(position,e.getIds(),e.getAttentionMask());
+  synchronized(tokenizerLock){
+   if(closed)throw new CancellationException();
+   Encoding e=tokenizer.encode(input);
+   return new Encoded(position,e.getIds(),e.getAttentionMask());
+  }
  }
  int tokens(String input){return tokens(input,false);}
  int queryTokens(String input){return tokens(input,true);}
  private int tokens(String input,boolean priority){
-  long waiting=PerfLog.now();gate.enter(priority);
-  try(var span=PerfLog.lockSpan("onnx.tokenizer",waiting)){
-   if(priority)adaptive.foregroundWait(PerfLog.elapsed(waiting));
-   int n=tokenizer.encode(input).getIds().length;span.count(n);return n;
-  }finally{gate.leave();}
+  long waiting=PerfLog.now();
+  synchronized(tokenizerLock){
+   if(closed)throw new CancellationException();
+   try(var span=PerfLog.lockSpan("onnx.tokenizer",waiting)){
+    int n=tokenizer.encode(input).getIds().length;
+    span.count(n);
+    return n;
+   }
+  }
  }
  private static void check(Encoded e){if(e.ids.length<1||e.ids.length>512||e.mask.length!=e.ids.length)throw new IllegalArgumentException("Input exceeds 512 embedding tokens or has invalid mask");}
  static long[][] padded(List<long[]> rows,int width,long value){
@@ -186,10 +195,11 @@ final class Embedder implements AutoCloseable {
  }
 
  float[] embed(String input)throws Exception{
+  Encoded encoded=encode(input,0);
   long waiting=PerfLog.now();gate.enter(true);
   try(var span=PerfLog.lockSpan("onnx.embed",waiting)){
    adaptive.foregroundWait(PerfLog.elapsed(waiting));
-   Encoded encoded=encode(input,0);span.count(encoded.ids.length);return infer(List.of(encoded)).getFirst();
+   span.count(encoded.ids.length);return infer(List.of(encoded)).getFirst();
   }finally{gate.leave();}
  }
 
@@ -326,11 +336,13 @@ final class Embedder implements AutoCloseable {
  List<float[]> embedBackground(List<String> texts,java.util.function.BooleanSupplier cancelled)throws Exception{
   if(texts.size()>AdaptiveBatch.MAX_ITEMS)throw new IllegalArgumentException("Embedding window too large");
   List<Encoded> enc=new ArrayList<>(texts.size());
-  for(int i=0;i<texts.size();i++){
-   if(cancelled.getAsBoolean())throw new CancellationException();
-   long wait=PerfLog.now();gate.enter(false);
-   try(var span=PerfLog.lockSpan("onnx.background.tokenize",wait)){Encoded x=encode(texts.get(i),i);check(x);span.count(x.ids.length);enc.add(x);}
-   finally{gate.leave();}
+  try(var span=PerfLog.span("onnx.background.tokenize")){
+   long totalTokens=0;
+   for(int i=0;i<texts.size();i++){
+    if(cancelled.getAsBoolean())throw new CancellationException();
+    Encoded x=encode(texts.get(i),i);check(x);totalTokens+=x.ids.length;enc.add(x);
+   }
+   span.count(totalTokens);
   }
   enc.sort(Comparator.comparingInt(x->x.ids.length));
   float[][] result=new float[texts.size()][];
@@ -359,5 +371,5 @@ final class Embedder implements AutoCloseable {
  boolean underResourcePressure(){return adaptive.isUnderPressure();}
  Map<String,Object> adaptiveStatus(){return adaptive.status();}
  void storagePressure(){adaptive.storagePressure();}
- public void close()throws Exception{closed=true;adaptive.save();try{session.close();}finally{tokenizer.close();}}
+ public void close()throws Exception{closed=true;adaptive.save();try{session.close();}finally{synchronized(tokenizerLock){tokenizer.close();}}}
 }

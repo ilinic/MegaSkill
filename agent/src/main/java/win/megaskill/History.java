@@ -99,13 +99,13 @@ final class History implements AutoCloseable {
         catch(DateTimeParseException | ArithmeticException e) { throw new IllegalArgumentException("Invalid at: use an ISO-8601 timestamp with timezone"); }
     }
 
-    record Head(int id, String version, boolean deleted, long time) {}
+    record Head(int id, long document, String version, boolean deleted, long time) {}
     private static Head head(Connection c, String skill, String path) throws SQLException {
         try (var p=sql(c,"""
-            SELECT v.id,version,deleted,observed FROM documents d JOIN versions v ON v.document=d.id
+            SELECT v.id,d.id,version,deleted,observed FROM documents d JOIN versions v ON v.document=d.id
             WHERE skill=? AND path=? ORDER BY observed DESC,v.id DESC LIMIT 1
             """,skill,path); var r=p.executeQuery()) {
-            return r.next()?new Head(r.getInt(1),r.getString(2),r.getBoolean(3),r.getLong(4)):null;
+            return r.next()?new Head(r.getInt(1),r.getLong(2),r.getString(3),r.getBoolean(4),r.getLong(5)):null;
         }
     }
     Head head(String skill,String path) throws SQLException {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.head.lock",waiting)){ return head(writer,skill,path); }}}
@@ -136,6 +136,8 @@ final class History implements AutoCloseable {
             for(int i=start+minChars-1; i<end; i++) {
                 if(text.charAt(i)=='\n' && (text.charAt(i-1)=='\n' ||
                     i>start+1 && text.charAt(i-1)=='\r' && text.charAt(i-2)=='\n')) {
+                    String prefix=text.substring(start,i+1).strip();
+                    if(prefix.startsWith("#") && prefix.indexOf('\n')<0 && i+1<end) continue;
                     end=i+1;
                     break;
                 }
@@ -187,7 +189,7 @@ final class History implements AutoCloseable {
                 addParts(insert,link,revision,original,1);
             }
             try(var commit=PerfLog.span("sqlite.commit")){writer.commit();}
-            return new Head(revision,hash,deleted,observed);
+            return new Head(revision,doc,hash,deleted,observed);
         } catch(Exception e) { PerfLog.sqlFailure(e);try(var rollback=PerfLog.span("sqlite.rollback")){writer.rollback();}throw e; }
         finally { writer.setAutoCommit(true); }}
     }}}
@@ -362,20 +364,20 @@ final class History implements AutoCloseable {
     }
     record AnalysisJob(int revision,long chunk,String skill,String path,String body) {}
     AnalysisJob nextAnalysis(List<String> activeFolders)throws Exception {
-        // The revision log is the durable queue, even when the model is disabled.
-        String allowed="d.skill NOT LIKE 'folder-%'";
-        if(!activeFolders.isEmpty())allowed+=" OR d.skill IN ("+String.join(",",Collections.nCopies(activeFolders.size(),"?"))+")";
+        // The live catalog is the durable queue, prioritizing managed skills and newest revisions.
+        String allowed="lc.skill NOT LIKE 'folder-%'";
+        if(!activeFolders.isEmpty())allowed+=" OR lc.skill IN ("+String.join(",",Collections.nCopies(activeFolders.size(),"?"))+")";
         try(var c=open();var p=sql(c,"""
-            SELECT v.id,vc.chunk,d.skill,d.path,c.body
-            FROM versions v JOIN documents d ON d.id=v.document
-            JOIN version_chunks vc ON vc.revision=v.id AND vc.original=0
+            SELECT lc.revision,vc.chunk,lc.skill,lc.path,c.body
+            FROM live_catalog lc
+            JOIN version_chunks vc ON vc.revision=lc.revision AND vc.original=0
             JOIN chunks c ON c.id=vc.chunk
-            WHERE v.deleted=0 AND ("""+allowed+"""
-            ) AND NOT EXISTS(SELECT 1 FROM analysis_done a WHERE a.revision=v.id AND a.chunk=vc.chunk)
-              AND NOT EXISTS(SELECT 1 FROM analysis_retry a WHERE a.revision=v.id AND a.chunk=vc.chunk AND a.retry_at>CAST(strftime('%s','now') AS INTEGER)*1000)
+            WHERE ("""+allowed+"""
+            ) AND NOT EXISTS(SELECT 1 FROM analysis_done a WHERE a.revision=lc.revision AND a.chunk=vc.chunk)
+              AND NOT EXISTS(SELECT 1 FROM analysis_retry a WHERE a.revision=lc.revision AND a.chunk=vc.chunk AND a.retry_at>CAST(strftime('%s','now') AS INTEGER)*1000)
               AND NOT EXISTS(SELECT 1 FROM version_chunks old WHERE old.original=0 AND old.chunk=vc.chunk
-                AND old.revision=(SELECT max(id) FROM versions WHERE document=v.document AND id<v.id))
-            ORDER BY v.id,vc.pos LIMIT 1
+                AND old.revision=(SELECT max(id) FROM versions WHERE document=lc.document AND id<lc.revision))
+            ORDER BY CASE WHEN lc.skill NOT LIKE 'folder-%' THEN 0 ELSE 1 END, lc.revision DESC, vc.pos ASC LIMIT 1
             """,activeFolders.toArray());var rows=p.executeQuery()){
             return rows.next()?new AnalysisJob(rows.getInt(1),rows.getLong(2),rows.getString(3),rows.getString(4),rows.getString(5)):null;
         }

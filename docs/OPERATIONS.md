@@ -29,7 +29,7 @@ External read-only folders configured in `sources.json` index document formats (
   ]
 }
 ```
-Use `"extensions": "*"` for a folder to allow all supported text/code/document formats there. Optional local CPU analysis runs via `llama-server.exe` on `127.0.0.1` (`2–4` threads, prompt-cache enabled, auto-unloads after 120 s idle, max 3 retries per chunk).
+Use `"extensions": "*"` for a folder to allow all supported text/code/document formats there, and `"localModelFolders": true` (default `false`) if you also want the local LLM to scan external folders instead of analyzing only managed skills. On startup and folder changes, excluded extensions are pruned from the catalog and Lucene index before scanning resumes. Optional local CPU analysis runs via `llama-server.exe` on `127.0.0.1` (`2–4` threads, prompt-cache enabled, auto-unloads after 120 s idle, max 3 retries per chunk).
 
 ## Local tests
 ```sh

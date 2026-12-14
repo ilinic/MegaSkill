@@ -45,6 +45,24 @@ class TemporalProgressTest {
   }
  }
 
+ @Test void skipsActiveDocumentWithoutAcknowledgingUntilReleased()throws Exception{
+  Path home=Files.createDirectories(temp.resolve("home-skip"));
+  Path lib=Files.createDirectories(temp.resolve("lib-skip"));
+  Path f=Files.writeString(lib.resolve("dummy.md"),"x");
+  var attrs=Files.readAttributes(f,BasicFileAttributes.class);
+  try(History h=new History(home,lib,String::length);
+      StandardAnalyzer qa=new StandardAnalyzer()){
+   var head=h.record("lab","doc.md",Filesafe.sha("abc"),"abc",attrs,"scan","filesystem",null,true);
+   var skippedId=new java.util.concurrent.atomic.AtomicLong(head.document());
+   try(TemporalIndex ti=new TemporalIndex(home,lib,h,null,qa,()->false,()->false,List::of,id->id==skippedId.get())){
+    ti.sync();
+    // Active document was skipped and stays in temporal_dirty unacknowledged.
+    assertEquals(1L,TemporalStore.queueCount(h));
+    assertFalse(ti.ready("lab"));
+   }
+  }
+ }
+
  @EnabledIfSystemProperty(named="megaskill.integration",matches="true")
  @Test void advancesCooperativelyYieldsToUrgentAndSwitchesExactVsAnn()throws Exception{
   Path home=Files.createDirectories(temp.resolve("home-int"));

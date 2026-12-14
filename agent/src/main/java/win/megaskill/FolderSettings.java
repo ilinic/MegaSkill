@@ -18,9 +18,10 @@ final class FolderSettings {
         boolean excludes(Path candidate){return excluded.stream().anyMatch(candidate::startsWith);}
         boolean acceptsExtension(String ext){return extensions.contains("*")||extensions.contains(ext.toLowerCase(Locale.ROOT));}
     }
-    record Config(List<Source> sources, boolean localModel, Set<String> defaultExtensions, boolean customDefaults) {
+    record Config(List<Source> sources, boolean localModel, Set<String> defaultExtensions, boolean customDefaults, boolean localModelFolders) {
         Config { sources=List.copyOf(sources); defaultExtensions=Set.copyOf(defaultExtensions); }
-        Config(List<Source> sources, boolean localModel) { this(sources,localModel,DEFAULT_EXTENSIONS,false); }
+        Config(List<Source> sources, boolean localModel) { this(sources,localModel,DEFAULT_EXTENSIONS,false,false); }
+        Config(List<Source> sources, boolean localModel, Set<String> defaultExtensions, boolean customDefaults) { this(sources,localModel,defaultExtensions,customDefaults,false); }
         Source get(String id){return sources.stream().filter(s->s.id.equals(id)).findFirst().orElse(null);}
         String paths(){return String.join(System.lineSeparator(),sources.stream().map(s->s.path.toString()).toList());}
     }
@@ -31,6 +32,7 @@ final class FolderSettings {
             JsonNode n=Main.JSON.readTree(Files.readString(file));
             boolean customDefaults=n.has("extensions")&&!n.get("extensions").isNull();
             Set<String> defaultExts=parseExtensions(n.get("extensions"),DEFAULT_EXTENSIONS);
+            boolean localModelFolders=n.path("localModelFolders").asBoolean(false);
             List<Source> sources=new ArrayList<>();
             for(JsonNode p:n.path("folders")){
                 String raw=p.isObject()?p.path("path").asText(""):p.asText("");
@@ -42,7 +44,7 @@ final class FolderSettings {
                 if(Files.isDirectory(path))path=path.toRealPath();
                 addSource(path,exts,hasCustom,sources);
             }
-            current=new Config(sources,n.path("localModel").asBoolean(),defaultExts,customDefaults);
+            current=new Config(sources,n.path("localModel").asBoolean(),defaultExts,customDefaults,localModelFolders);
         }else current=new Config(List.of(),false);
     }
     Config get(){return current;}
@@ -73,9 +75,10 @@ final class FolderSettings {
         Map<String,Object> out=new LinkedHashMap<>();
         out.put("folders",serialized);
         out.put("localModel",model);
+        if(prev.localModelFolders())out.put("localModelFolders",true);
         if(prev.customDefaults())out.put("extensions",sortedExtensions(prev.defaultExtensions()));
         Main.privateWrite(file,Main.JSON.writeValueAsString(out));
-        current=new Config(sources,model,prev.defaultExtensions(),prev.customDefaults());
+        current=new Config(sources,model,prev.defaultExtensions(),prev.customDefaults(),prev.localModelFolders());
     }
     private static List<String> sortedExtensions(Set<String> exts){return exts.stream().sorted().toList();}
     static Set<String> parseExtensions(JsonNode node,Set<String> fallback){

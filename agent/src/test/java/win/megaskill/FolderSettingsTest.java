@@ -73,6 +73,19 @@ class FolderSettingsTest {
   var reloaded=new FolderSettings(home,lib);
   assertTrue(reloaded.get().sources().get(1).acceptsExtension("py"));
   assertFalse(reloaded.get().sources().get(0).acceptsExtension("docx"));
+  assertFalse(reloaded.get().localModelFolders());
+ }
+ @Test void defaultsAndPreservesLocalModelFoldersFlag()throws Exception{
+  Path home=Files.createDirectories(temp.resolve("home-lm")),lib=Files.createDirectories(temp.resolve("lib-lm"));
+  Path docsDir=Files.createDirectories(temp.resolve("docs-lm"));
+  Files.writeString(home.resolve("sources.json"),Main.JSON.writeValueAsString(java.util.Map.of(
+      "localModel",true,
+      "localModelFolders",true,
+      "folders",java.util.List.of(docsDir.toString()))));
+  var settings=new FolderSettings(home,lib);
+  assertTrue(settings.get().localModelFolders());
+  settings.save(docsDir.toString(),true);
+  assertTrue(new FolderSettings(home,lib).get().localModelFolders());
  }
  @Test void acceptsQuotedParentAndExcludesManagedLibrary()throws Exception{
   Path home=Files.createDirectories(temp.resolve("home"));

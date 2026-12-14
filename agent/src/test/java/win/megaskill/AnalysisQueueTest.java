@@ -55,4 +55,27 @@ class AnalysisQueueTest {
    }
   }
  }
+ @Test void prioritizesManagedAndNewestLiveRevisionsAndSkipsDeleted()throws Exception{
+  Path lib=Files.createDirectories(temp.resolve("lib3")),home=Files.createDirectories(temp.resolve("home3"));
+  Path file=Files.writeString(lib.resolve("doc.md"),"A proposed design one.\n\nAnother proposed design.");
+  var attrs=Files.readAttributes(file,BasicFileAttributes.class);
+  try(var h=new History(home,lib,String::length)){
+   h.record("folder-ext1","ext.md",Filesafe.sha("Hypothesis in external folder."),"Hypothesis in external folder.",attrs,"scan","filesystem",null,true);
+   h.record("lab","old.md",Filesafe.sha("Hypothesis older managed."),"Hypothesis older managed.",attrs,"scan","filesystem",null,true);
+   h.record("lab","new.md",Filesafe.sha("Hypothesis newest managed."),"Hypothesis newest managed.",attrs,"scan","filesystem",null,true);
+   var first=h.nextAnalysis(java.util.List.of("folder-ext1"));
+   assertNotNull(first);
+   assertEquals("lab",first.skill());
+   assertEquals("new.md",first.path());
+   h.delete("lab","new.md","editor");
+   var second=h.nextAnalysis(java.util.List.of("folder-ext1"));
+   assertNotNull(second);
+   assertEquals("old.md",second.path());
+   h.finishAnalysis(second,null);
+   var third=h.nextAnalysis(java.util.List.of("folder-ext1"));
+   assertNotNull(third);
+   assertEquals("folder-ext1",third.skill());
+   assertNull(h.nextAnalysis(java.util.List.of()));
+  }
+ }
 }

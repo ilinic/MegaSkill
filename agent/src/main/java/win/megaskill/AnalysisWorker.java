@@ -1,6 +1,7 @@
 package win.megaskill;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,7 +50,8 @@ final class AnalysisWorker implements AutoCloseable {
                 return;
             }
             var cfg=folders.get();
-            var job=history.nextAnalysis(cfg.sources().stream().map(FolderSettings.Source::id).toList());
+            List<String> analysisFolders=cfg.localModelFolders()?cfg.sources().stream().map(FolderSettings.Source::id).toList():List.of();
+            var job=history.nextAnalysis(analysisFolders);
             if(job==null){
                 status="Up to date";
                 LocalModel idle=model.get();if(idle!=null)idle.stopIfIdle(LocalModel.IDLE_UNLOAD_MS);

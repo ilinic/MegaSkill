@@ -12,6 +12,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongPredicate;
 import java.io.*;
 import java.util.stream.*;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -59,6 +60,8 @@ final class Knowledge implements AutoCloseable {
  private final AtomicBoolean scanRequested=new AtomicBoolean();
  private volatile long lastFullScan;
  private volatile boolean fullRequested;
+ private final AtomicBoolean reconcileBeforeScan=new AtomicBoolean(true);
+ private volatile long activeDocumentId=-1L;
  private volatile int errors;
  // Internal scan counter for diagnostics only; not part of the MCP response.
  int indexErrorCount(){return errors;}
@@ -84,7 +87,8 @@ final class Knowledge implements AutoCloseable {
   try{historical=new TemporalIndex(home,this.root,history,embeddings,queryAnalyzer,
       ()->indexQueue.hasUrgent()||embeddings.waitingForeground()>0||embeddings.underResourcePressure(),
       ()->scanning||lastScan==0,
-      ()->folders.get().sources().stream().map(FolderSettings.Source::id).toList());}
+      ()->folders.get().sources().stream().map(FolderSettings.Source::id).toList(),
+      docId->docId==activeDocumentId);}
   catch(Exception e){System.err.println("Historical index unavailable ("+e.getClass().getSimpleName()+"); exact history search remains available");}
   temporal=historical;
   startWatcher();
@@ -307,6 +311,9 @@ final class Knowledge implements AutoCloseable {
    while(!closing){
     flushWatchPending(false);
     if(scanRequested.getAndSet(false)){
+     if(reconcileBeforeScan.getAndSet(false)){
+      reconcilePass();
+     }
      boolean needFull=fullRequested||(System.currentTimeMillis()-lastFullScan>=FULL_SCAN_MS);
      if(activeCursor==null||(needFull&&!activeCursor.full)){
       fullRequested=false;
@@ -393,7 +400,22 @@ final class Knowledge implements AutoCloseable {
  }
 
  private void finishScanPass(ScanCursor cursor)throws Exception{
+  reconcilePass();
+  if(!closing){
+   lastScan=System.currentTimeMillis();
+   if(cursor.full)lastFullScan=cursor.startedAt;
+   if(indexQueue.consumeOverflow())scanRequested.set(true);
+  }
+ }
+ private void reconcilePass()throws Exception{
   try(var span=PerfLog.span("history.reconcile");var watch=PerfLog.watch("history.reconcile")){reconcileHistory();}
+  pruneRemovedSources();
+  long mutationWait=PerfLog.now();
+  synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
+  pendingCommits=0;lastCommitMs=System.currentTimeMillis();
+  if(!closing)lastReconcile=System.currentTimeMillis();
+ }
+ private void pruneRemovedSources()throws Exception{
   IndexSearcher searcher=manager.acquire();
   try{
    ScoreDoc after=null;Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.SHOULD).add(new TermQuery(new Term("kind","stat")),BooleanClause.Occur.SHOULD).build();
@@ -404,15 +426,6 @@ final class Knowledge implements AutoCloseable {
     }after=hits.scoreDocs[hits.scoreDocs.length-1];
    }
   }finally{manager.release(searcher);}
-  long mutationWait=PerfLog.now();
-  synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
-  pendingCommits=0;lastCommitMs=System.currentTimeMillis();
-  if(!closing){
-   lastScan=System.currentTimeMillis();
-   lastReconcile=lastScan;
-   if(cursor.full)lastFullScan=cursor.startedAt;
-   if(indexQueue.consumeOverflow())scanRequested.set(true);
-  }
  }
 
  private ProcessResult processQueuedItem(IndexQueue.Item item)throws Exception{
@@ -446,7 +459,7 @@ final class Knowledge implements AutoCloseable {
  private String relative(Path p){var s=external(p);return s==null?root.relativize(p).toString().replace(File.separatorChar,'/'):s.id()+"/"+s.path().relativize(p).toString().replace(File.separatorChar,'/');}
  void saveSettings(String paths,boolean model)throws Exception{
   var before=folders.get().sources();synchronized(mutations){folders.save(paths,model);history.registerSources(folders.get().sources());}analysis.settingsChanged();
-  if(!before.equals(folders.get().sources())){startWatcher();requestScan(true);}
+  if(!before.equals(folders.get().sources())){startWatcher();reconcileBeforeScan.set(true);requestScan(true);}
  }
  private Path skillRoot(String s)throws IOException{var x=folders.get().get(s);if(x!=null)return x.path();if(s.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("FOLDER_NOT_CONNECTED");return Filesafe.resolve(root,Filesafe.skill(s));}
  private Path doc(String s,String p)throws IOException{var x=folders.get().get(s);if(x!=null){Path f=Filesafe.resolve(x.path(),p);if(x.excludes(f)||!FolderSettings.allowed(x.path().relativize(f)))throw new IllegalArgumentException("Excluded path");return f;}return Filesafe.resolve(root,Filesafe.skill(s)+"/"+p);}
@@ -557,6 +570,8 @@ final class Knowledge implements AutoCloseable {
    }}
   }
   List<Document> block=new ArrayList<>();
+  activeDocumentId=head.document();
+  try{
   try(var chunks=PerfLog.span("index.chunks")){
   Document source=base(id,skill,hash,"source");
   source.add(new StoredField("revision",head.id()));
@@ -585,6 +600,7 @@ final class Knowledge implements AutoCloseable {
   // No forced fsync per file: urgent items trigger NRT refresh immediately, commits happen in batches or when idle.
   {long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(!visible(p)||!hash.equals(Filesafe.sha(p))||!head.equals(history.head(skill,path))){PerfLog.event("index.race",0,0,0,0,0,"changed_before_publish");return ProcessResult.UNCHANGED;}try(var span=PerfLog.span("index.publish")){writer.updateDocuments(new Term("source",id),block);putStat(id,skill,size,mtime,null);span.count(block.size()-1);}}}}
   return ProcessResult.CHANGED;
+  }finally{activeDocumentId=-1L;}
  }
  private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
                            String id,String skill,String hash,History.Head head)throws Exception{

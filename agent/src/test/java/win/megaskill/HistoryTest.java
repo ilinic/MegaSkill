@@ -139,4 +139,14 @@ class HistoryTest {
         assertEquals(0,node(h.events("demo",node(Map.of("idea","MS-100","mode","current")))).path("items").size());
         assertEquals(2,node(h.list("demo","notes/ideas.md",node(Map.of()))).path("items").size());
     }
+
+    @Test void attachesSingleLineHeadingToFollowingParagraph()throws Exception {
+        String md="# Title\n\nBody paragraph with details.\n\nSecond paragraph.";
+        var parts=h.split(md);
+        assertEquals(2,parts.size());
+        assertEquals("# Title\n\nBody paragraph with details.\n\n",parts.get(0).text());
+        assertEquals("Second paragraph.",parts.get(1).text());
+        var head=add("demo","headings.md",md);
+        assertEquals(md,h.revision("demo","headings.md",head.id()).text());
+    }
 }

@@ -30,6 +30,7 @@ final class TemporalIndex implements AutoCloseable {
     private final BooleanSupplier urgentLiveBusy;
     private final BooleanSupplier backgroundScanning;
     private final Supplier<List<String>> activeFolders;
+    private final LongPredicate skipDocument;
     private final Object publication=new Object();
     private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r->{
         Thread t=new Thread(r,"megaskill-temporal");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;
@@ -44,14 +45,21 @@ final class TemporalIndex implements AutoCloseable {
 
     TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
                   BooleanSupplier urgentLiveBusy,Supplier<List<String>> activeFolders)throws Exception{
-        this(home,root,h,model,queryAnalyzer,urgentLiveBusy,()->false,activeFolders);
+        this(home,root,h,model,queryAnalyzer,urgentLiveBusy,()->false,activeFolders,id->false);
     }
 
     TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
                   BooleanSupplier urgentLiveBusy,BooleanSupplier backgroundScanning,
                   Supplier<List<String>> activeFolders)throws Exception{
+        this(home,root,h,model,queryAnalyzer,urgentLiveBusy,backgroundScanning,activeFolders,id->false);
+    }
+
+    TemporalIndex(Path home,Path root,History h,Embedder model,Analyzer queryAnalyzer,
+                  BooleanSupplier urgentLiveBusy,BooleanSupplier backgroundScanning,
+                  Supplier<List<String>> activeFolders,LongPredicate skipDocument)throws Exception{
         history=h;this.model=model;this.queryAnalyzer=queryAnalyzer;
-        this.urgentLiveBusy=urgentLiveBusy;this.backgroundScanning=backgroundScanning;this.activeFolders=activeFolders;
+        this.urgentLiveBusy=urgentLiveBusy;this.backgroundScanning=backgroundScanning;
+        this.activeFolders=activeFolders;this.skipDocument=skipDocument!=null?skipDocument:id->false;
         Path path=Files.createDirectories(home.resolve("temporal-index").resolve(Filesafe.sha(root.toString()+"|"+History.MODEL+"|interval-v1")));
         dir=FSDirectory.open(path);
         boolean rebuild=!DirectoryReader.indexExists(dir);
@@ -113,6 +121,7 @@ final class TemporalIndex implements AutoCloseable {
                 for(var job:jobs){
                     check();
                     if(urgentLiveBusy.getAsBoolean()){yielded=true;break;}
+                    if(skipDocument.test(job.document()))continue;
                     List<Document> docs;
                     try(var file=PerfLog.file(PerfLog.target(Long.toString(job.document())));var span=PerfLog.span("temporal.document");var operation=PerfLog.watch("temporal.document")){
                         docs=build(job,liveScanning);
