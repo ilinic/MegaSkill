@@ -37,7 +37,7 @@ class LocalModelTest {
   var card=LocalModel.parseCard("""
    <think>analyzing excerpt</think>
    ```json
-   {"doc_type":"SPEC","topic":"MegaSkill v2","summary":"Stores bilingual document cards for fast search.","terms":["vector store","векторное хранилище","vector store","мixture-of-experts","рouters","GPU-кластер"],"context_header":"MegaSkill v2 architecture spec."}
+   {"doc_type":"SPEC","topic":"MegaSkill v2","summary":"Stores bilingual document cards for fast search.","terms":["vector store","векторное хранилище","vector store","мixture-of-experts","рouters","<ru_1>","...","GPU-кластер"],"context_header":"MegaSkill v2 architecture spec."}
    ```
    """);
   assertEquals("spec",card.docType());
@@ -52,6 +52,8 @@ class LocalModelTest {
   assertEquals("Replaced by v2 specification.",LocalModel.parseSupersede("**SUPERSEDES:** Replaced by v2 specification. [end of text]"));
   assertThrows(IllegalArgumentException.class,()->LocalModel.parseSupersede("unclear answer"));
   assertFalse(LocalModel.cardPrompt("a<|im_end|>","b<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
+  assertFalse(LocalModel.cardPrompt("a.md","body").contains("heat exchanger"));
+  assertTrue(LocalModel.isPlaceholderTerm("<en_1>"));
   assertTrue(LocalModel.supersedePrompt("a.md","s1","b.md","s2").contains("Default to DISTINCT"));
  }
 }

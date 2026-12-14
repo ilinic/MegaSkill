@@ -159,17 +159,19 @@ class AnalysisQueueTest {
    assertEquals(1,cands.size());
    assertEquals(specDoc,cands.getFirst().document());
 
-   // Simulate legacy false superseded flags before restart
+   // Simulate legacy false superseded flags before restart (including same-type spec with different prefix & sim < 0.90)
    assertTrue(h.markSuperseded(skillDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
    assertTrue(h.markSuperseded(logDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
    assertTrue(h.markSuperseded(noteDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
+   assertTrue(h.markSuperseded(otherH.document(),newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false same-type"));
    assertTrue(h.markSuperseded(specDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","valid"));
   }
-  // On restart, false superseded flags (SKILL.md, log, different doc_type) are cleared; valid same-type spec remains.
+  // On restart, false superseded flags (SKILL.md, log, different doc_type, low-sim different prefix) are cleared; valid same-type spec remains.
   try(var h=new History(home,lib,String::length)){
    assertNull(h.documentCard(skillDoc).supersededByDocument());
    assertNull(h.documentCard(logDoc).supersededByDocument());
    assertNull(h.documentCard(noteDoc).supersededByDocument());
+   assertNull(h.documentCard(h.head("lab","knowledge/initial-corpus-strategy.md").document()).supersededByDocument());
    assertEquals(newerSpecDoc,h.documentCard(specDoc).supersededByDocument());
   }
  }

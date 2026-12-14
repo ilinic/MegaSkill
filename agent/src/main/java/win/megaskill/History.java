@@ -646,6 +646,7 @@ final class History implements AutoCloseable {
     }
 
     private static void cleanupFalseSuperseded(Connection c)throws SQLException {
+        long now=System.currentTimeMillis();
         update(c,"""
             UPDATE document_cards
             SET superseded_by_document=NULL, superseded_by_path=NULL, superseded_reason=NULL,
@@ -665,7 +666,29 @@ final class History implements AutoCloseable {
                   AND newer.doc_type=document_cards.doc_type
               )
             )
-            """,System.currentTimeMillis());
+            """,now);
+        List<Long> toClear=new ArrayList<>();
+        try(var p=sql(c,"""
+            SELECT dc.document, d.path, dc.vector, dc.superseded_by_path, newer.vector
+            FROM document_cards dc
+            JOIN documents d ON d.id=dc.document
+            JOIN document_cards newer ON newer.document=dc.superseded_by_document
+            WHERE dc.superseded_by_document IS NOT NULL
+            """);var r=p.executeQuery()){
+            while(r.next()){
+                long docId=r.getLong(1);
+                String oldPath=r.getString(2), newPath=r.getString(4);
+                byte[] v1=r.getBytes(3), v2=r.getBytes(5);
+                if(v1==null||v2==null){toClear.add(docId);continue;}
+                float[] a=decode(v1), b=decode(v2);
+                double dot=0;
+                for(int i=0;i<a.length&&i<b.length;i++)dot+=(double)a[i]*b[i];
+                if(!(dot>=0.90||(dot>=0.84&&sharesFilePrefix(oldPath,newPath))))toClear.add(docId);
+            }
+        }
+        for(long docId:toClear){
+            update(c,"UPDATE document_cards SET superseded_by_document=NULL,superseded_by_path=NULL,superseded_reason=NULL,card_version=card_version+1,updated=? WHERE document=?",now,docId);
+        }
     }
 
     List<SimilarCard> findSupersedeCandidates(long document,int revision,String skill,String path,String docType,float[] vector,int limit)throws SQLException {
