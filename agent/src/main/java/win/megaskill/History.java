@@ -86,6 +86,7 @@ final class History implements AutoCloseable {
                   attempts INTEGER NOT NULL,
                   retry_at INTEGER NOT NULL)
                 """);
+            cleanupFalseSuperseded(writer);
         } catch(Exception e) { writer.close(); throw e; }
         try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);}catch(Exception e){writer.close();throw e;}
     }
@@ -602,20 +603,90 @@ final class History implements AutoCloseable {
         }
     }
 
-    List<SimilarCard> findSupersedeCandidates(long document,int revision,String skill,float[] vector,int limit)throws SQLException {
-        if(vector==null||limit<=0)return List.of();
+    static boolean isSupersedeProtected(String path,String docType) {
+        if(docType!=null) {
+            String t=docType.strip().toLowerCase(Locale.ROOT);
+            if(t.equals("log")||t.equals("code"))return true;
+        }
+        if(path!=null) {
+            String p=path.replace('\\','/').toLowerCase(Locale.ROOT);
+            int slash=p.lastIndexOf('/');
+            String name=slash>=0?p.substring(slash+1):p;
+            if(name.equals("skill.md")||name.equals("readme.md"))return true;
+        }
+        return false;
+    }
+
+    static boolean sharesFilePrefix(String pathA,String pathB) {
+        String[] a=fileNameTokens(pathA), b=fileNameTokens(pathB);
+        if(a.length==0||b.length==0)return false;
+        if(a.length>=2&&b.length>=2&&a[0].equals(b[0])&&a[1].equals(b[1])&&(hasLetter(a[0])||hasLetter(a[1])))return true;
+        return a[0].equals(b[0])&&a[0].length()>=5&&hasLetter(a[0]);
+    }
+
+    private static String[] fileNameTokens(String path) {
+        if(path==null||path.isBlank())return new String[0];
+        String p=path.replace('\\','/').toLowerCase(Locale.ROOT);
+        int slash=p.lastIndexOf('/');
+        String name=slash>=0?p.substring(slash+1):p;
+        int dot=name.lastIndexOf('.');
+        if(dot>0)name=name.substring(0,dot);
+        List<String> out=new ArrayList<>();
+        for(String tok:name.split("[-_\\s.]+")) {
+            if(!tok.isBlank())out.add(tok);
+        }
+        return out.toArray(String[]::new);
+    }
+
+    private static boolean hasLetter(String s) {
+        for(int i=0;i<s.length();i++) {
+            if(Character.isLetter(s.charAt(i)))return true;
+        }
+        return false;
+    }
+
+    private static void cleanupFalseSuperseded(Connection c)throws SQLException {
+        update(c,"""
+            UPDATE document_cards
+            SET superseded_by_document=NULL, superseded_by_path=NULL, superseded_reason=NULL,
+                card_version=card_version+1, updated=?
+            WHERE superseded_by_document IS NOT NULL AND (
+              doc_type IN ('log','code')
+              OR EXISTS(
+                SELECT 1 FROM documents d WHERE d.id=document_cards.document AND (
+                  lower(d.path) IN ('skill.md','readme.md')
+                  OR lower(d.path) LIKE '%/skill.md'
+                  OR lower(d.path) LIKE '%/readme.md'
+                )
+              )
+              OR NOT EXISTS(
+                SELECT 1 FROM document_cards newer
+                WHERE newer.document=document_cards.superseded_by_document
+                  AND newer.doc_type=document_cards.doc_type
+              )
+            )
+            """,System.currentTimeMillis());
+    }
+
+    List<SimilarCard> findSupersedeCandidates(long document,int revision,String skill,String path,String docType,float[] vector,int limit)throws SQLException {
+        if(vector==null||limit<=0||docType==null||docType.isBlank()||isSupersedeProtected(path,docType))return List.of();
         List<SimilarCard> found=new ArrayList<>();
         try(var c=open();var p=sql(c,"""
             SELECT dc.document,dc.revision,lc.path,dc.doc_type,dc.topic,dc.summary,dc.vector
             FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document
-            WHERE lc.skill=? AND dc.document<>? AND dc.revision<? AND dc.superseded_by_document IS NULL AND dc.vector IS NOT NULL
+            WHERE lc.skill=? AND dc.document<>? AND dc.revision<? AND dc.doc_type=?
+              AND dc.superseded_by_document IS NULL AND dc.vector IS NOT NULL
             ORDER BY dc.revision DESC LIMIT 500
-            """,skill,document,revision);var r=p.executeQuery()){
+            """,skill,document,revision,docType);var r=p.executeQuery()){
             while(r.next()) {
+                String otherPath=r.getString(3), otherType=r.getString(4);
+                if(isSupersedeProtected(otherPath,otherType))continue;
                 float[] other=decode(r.getBytes(7));
                 double dot=0;
                 for(int i=0;i<vector.length&&i<other.length;i++)dot+=(double)vector[i]*other[i];
-                if(dot>=0.84)found.add(new SimilarCard(r.getLong(1),r.getInt(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6),dot));
+                if(dot>=0.90||(dot>=0.84&&sharesFilePrefix(path,otherPath))) {
+                    found.add(new SimilarCard(r.getLong(1),r.getInt(2),otherPath,otherType,r.getString(5),r.getString(6),dot));
+                }
             }
         }
         found.sort(Comparator.comparingDouble(SimilarCard::similarity).reversed());

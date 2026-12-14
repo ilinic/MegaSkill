@@ -37,18 +37,21 @@ class LocalModelTest {
   var card=LocalModel.parseCard("""
    <think>analyzing excerpt</think>
    ```json
-   {"doc_type":"SPEC","topic":"MegaSkill v2","summary":"Stores bilingual document cards for fast search.","terms":["vector store","векторное хранилище","vector store"],"context_header":"MegaSkill v2 architecture spec."}
+   {"doc_type":"SPEC","topic":"MegaSkill v2","summary":"Stores bilingual document cards for fast search.","terms":["vector store","векторное хранилище","vector store","мixture-of-experts","рouters","GPU-кластер"],"context_header":"MegaSkill v2 architecture spec."}
    ```
    """);
   assertEquals("spec",card.docType());
   assertEquals("MegaSkill v2",card.topic());
-  assertEquals(java.util.List.of("vector store","векторное хранилище"),card.terms());
+  assertEquals(java.util.List.of("vector store","векторное хранилище","GPU-кластер"),card.terms());
   assertEquals("MegaSkill v2 architecture spec.",card.contextHeader());
+  assertTrue(LocalModel.hasMixedScriptWord("мorfологический анализ"));
+  assertFalse(LocalModel.hasMixedScriptWord("LLM-инференс"));
   assertEquals("other",LocalModel.parseCard("{\"doc_type\":\"weird\",\"summary\":\"Fallback works.\"}").docType());
   assertThrows(IllegalArgumentException.class,()->LocalModel.parseCard("not json at all"));
   assertNull(LocalModel.parseSupersede("DISTINCT.\n"));
   assertEquals("Replaced by v2 specification.",LocalModel.parseSupersede("**SUPERSEDES:** Replaced by v2 specification. [end of text]"));
   assertThrows(IllegalArgumentException.class,()->LocalModel.parseSupersede("unclear answer"));
   assertFalse(LocalModel.cardPrompt("a<|im_end|>","b<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
+  assertTrue(LocalModel.supersedePrompt("a.md","s1","b.md","s2").contains("Default to DISTINCT"));
  }
 }

@@ -98,7 +98,7 @@ final class AnalysisWorker implements AutoCloseable {
             if(cardVector!=null&&!job.sample().isBlank()){
                 LocalModel m=model.get();
                 if(m!=null){
-                    for(var cand:history.findSupersedeCandidates(job.document(),job.revision(),job.skill(),cardVector,2)){
+                    for(var cand:history.findSupersedeCandidates(job.document(),job.revision(),job.skill(),job.path(),draft.docType(),cardVector,2)){
                         if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())break;
                         try(var trace=PerfLog.background("analysis.local","");var span=PerfLog.span("analysis.supersede");var watch=PerfLog.watch("analysis.supersede")){
                             String reason=m.checkSupersede(cand.path(),cand.summary(),job.path(),draft.summary());

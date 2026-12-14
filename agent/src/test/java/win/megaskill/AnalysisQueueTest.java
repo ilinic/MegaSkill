@@ -109,7 +109,7 @@ class AnalysisQueueTest {
    assertNotNull(job2);
    assertEquals("specs/v2.md",job2.path());
    h.saveDocumentCard(job2,new LocalModel.CardDraft("spec","Lab Spec v2","Updated spec.",java.util.List.of("spec","обновление"),"Lab v2 spec."),v);
-   var cands=h.findSupersedeCandidates(newHead.document(),newHead.id(),"lab",v,2);
+   var cands=h.findSupersedeCandidates(newHead.document(),newHead.id(),"lab","specs/v2.md","spec",v,2);
    assertEquals(1,cands.size());
    assertEquals(oldHead.document(),cands.getFirst().document());
    assertTrue(h.markSuperseded(oldHead.document(),newHead.document(),"specs/v2.md","Replaced by v2"));
@@ -124,6 +124,53 @@ class AnalysisQueueTest {
    assertEquals(1,map.path("superseded_documents").asInt());
    assertEquals(1,map.at("/groups/0/active_documents").asInt());
    assertEquals("specs/v2.md",map.at("/groups/0/highlights/0/path").asText());
+  }
+ }
+ @Test void guardsSupersedeCandidatesAndCleansFalseSupersededOnStartup()throws Exception{
+  Path lib=Files.createDirectories(temp.resolve("lib5")),home=Files.createDirectories(temp.resolve("home5"));
+  Path file=Files.writeString(lib.resolve("doc.md"),"seed");
+  var attrs=Files.readAttributes(file,BasicFileAttributes.class);
+  float[] base=new float[Embedder.DIM]; base[0]=1f;
+  // Two distinct vectors each having dot = 0.86 with base, and dot = 0.7396 with each other
+  float[] sim86a=new float[Embedder.DIM]; sim86a[0]=0.86f; sim86a[1]=(float)Math.sqrt(1.0-0.86*0.86);
+  float[] sim86b=new float[Embedder.DIM]; sim86b[0]=0.86f; sim86b[2]=(float)Math.sqrt(1.0-0.86*0.86);
+  long skillDoc,logDoc,noteDoc,specDoc,newerSpecDoc;
+  try(var h=new History(home,lib,String::length)){
+   var skillH=h.record("lab","SKILL.md",Filesafe.sha("skill"),"skill",attrs,"scan","filesystem",null,true);
+   var logH=h.record("lab","knowledge/project-log.md",Filesafe.sha("log"),"log",attrs,"scan","filesystem",null,true);
+   var noteH=h.record("lab","knowledge/discovery-spec-v1-0.md",Filesafe.sha("note"),"note",attrs,"scan","filesystem",null,true);
+   var specH=h.record("lab","knowledge/discovery-spec-draft.md",Filesafe.sha("spec"),"spec",attrs,"scan","filesystem",null,true);
+   skillDoc=skillH.document(); logDoc=logH.document(); noteDoc=noteH.document(); specDoc=specH.document();
+   h.saveDocumentCard(new History.CardJob(skillDoc,skillH.id(),"lab","SKILL.md","skill"),new LocalModel.CardDraft("spec","Lab","Skill.",java.util.List.of(),"Skill"),base);
+   h.saveDocumentCard(new History.CardJob(logDoc,logH.id(),"lab","knowledge/project-log.md","log"),new LocalModel.CardDraft("log","Log","Log.",java.util.List.of(),"Log"),base);
+   h.saveDocumentCard(new History.CardJob(noteDoc,noteH.id(),"lab","knowledge/discovery-spec-v1-0.md","note"),new LocalModel.CardDraft("note","Note","Note.",java.util.List.of(),"Note"),base);
+   h.saveDocumentCard(new History.CardJob(specDoc,specH.id(),"lab","knowledge/discovery-spec-draft.md","spec"),new LocalModel.CardDraft("spec","Spec","Draft.",java.util.List.of(),"Draft"),base);
+
+   // Different filename prefix with similarity 0.86 -> rejected (< 0.90)
+   var otherH=h.record("lab","knowledge/initial-corpus-strategy.md",Filesafe.sha("strat"),"strat",attrs,"scan","filesystem",null,true);
+   h.saveDocumentCard(new History.CardJob(otherH.document(),otherH.id(),"lab","knowledge/initial-corpus-strategy.md","strat"),new LocalModel.CardDraft("spec","Strategy","Strat.",java.util.List.of(),"Strat"),sim86a);
+   assertTrue(h.findSupersedeCandidates(otherH.document(),otherH.id(),"lab","knowledge/initial-corpus-strategy.md","spec",sim86a,5).isEmpty());
+
+   // Same filename prefix (discovery-spec-*) with similarity 0.86 -> matches only same doc_type non-protected spec
+   var newSpecH=h.record("lab","knowledge/discovery-spec-v1-1.md",Filesafe.sha("spec11"),"spec11",attrs,"scan","filesystem",null,true);
+   newerSpecDoc=newSpecH.document();
+   h.saveDocumentCard(new History.CardJob(newerSpecDoc,newSpecH.id(),"lab","knowledge/discovery-spec-v1-1.md","spec11"),new LocalModel.CardDraft("spec","Spec 1.1","Spec 1.1.",java.util.List.of(),"Spec 1.1"),sim86b);
+   var cands=h.findSupersedeCandidates(newerSpecDoc,newSpecH.id(),"lab","knowledge/discovery-spec-v1-1.md","spec",sim86b,5);
+   assertEquals(1,cands.size());
+   assertEquals(specDoc,cands.getFirst().document());
+
+   // Simulate legacy false superseded flags before restart
+   assertTrue(h.markSuperseded(skillDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
+   assertTrue(h.markSuperseded(logDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
+   assertTrue(h.markSuperseded(noteDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","false"));
+   assertTrue(h.markSuperseded(specDoc,newerSpecDoc,"knowledge/discovery-spec-v1-1.md","valid"));
+  }
+  // On restart, false superseded flags (SKILL.md, log, different doc_type) are cleared; valid same-type spec remains.
+  try(var h=new History(home,lib,String::length)){
+   assertNull(h.documentCard(skillDoc).supersededByDocument());
+   assertNull(h.documentCard(logDoc).supersededByDocument());
+   assertNull(h.documentCard(noteDoc).supersededByDocument());
+   assertEquals(newerSpecDoc,h.documentCard(specDoc).supersededByDocument());
   }
  }
 }
