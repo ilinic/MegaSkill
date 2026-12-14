@@ -2,7 +2,13 @@ import {describe,it,expect} from "vitest";
 import Ajv from "ajv";
 import {tools,names} from "../src/catalog";
 import {bearer,digest,secret,origin,readJson,type Env} from "../src/types";
-import {authOptions,MCP_AUTH_SCOPES,ACCESS_TOKEN_TTL,REFRESH_TOKEN_TTL} from "../src/auth";
+import {authenticateMcp,authOptions,clearVerifiedTokenCache,MCP_AUTH_SCOPES,MCP_SCOPE,ACCESS_TOKEN_TTL,REFRESH_TOKEN_TTL,type Auth} from "../src/auth";
+import {mcpResponse} from "../src/mcp";
+
+function fakeJwt(expSec:number):string{
+ const enc=(obj:unknown)=>Buffer.from(JSON.stringify(obj)).toString("base64url");
+ return `${enc({alg:"EdDSA",typ:"at+jwt"})}.${enc({sub:"user-1",exp:expSec})}.sig1234567890abcdef`;
+}
 
 describe("shared MCP contract",()=>{
  const ajv=new Ajv({strict:true});
@@ -62,5 +68,83 @@ describe("gateway boundaries",()=>{
  });
  it("rejects oversized JSON bodies",async()=>{
   await expect(readJson(new Request("https://example.com/",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:"123456"})}),8)).rejects.toThrow();
+ });
+ it("retries transient 401 for unexpired JWT, caches verified identity, and clears on invalidation",async()=>{
+  clearVerifiedTokenCache();
+  const exp=Math.floor(Date.now()/1000)+3600;
+  const token=fakeJwt(exp);
+  let calls=0;
+  const auth:Auth={
+   handler:async()=>new Response("ok"),
+   api:{
+    getSession:async()=>null,
+    verifyMegaSkillToken:async()=>{
+     calls++;
+     if(calls===1)throw {status:401,body:{error:"invalid_token"}};
+     return {active:true,iss:"https://example.com/api/auth",aud:"https://example.com",sub:"user-1",exp,scope:MCP_SCOPE,client_id:"client-a"} as any;
+    }
+   }
+  };
+  const mkReq=()=>new Request("https://example.com/",{method:"POST",headers:{Authorization:"Bearer "+token}});
+  const first=await authenticateMcp(mkReq(),env,auth);
+  expect(first).toEqual({userId:"user-1",clientId:"client-a"});
+  expect(calls).toBe(2);
+
+  // Subsequent parallel calls hit the short verified-token cache without re-querying Better Auth.
+  const burst=await Promise.all([authenticateMcp(mkReq(),env,auth),authenticateMcp(mkReq(),env,auth),authenticateMcp(mkReq(),env,auth)]);
+  expect(burst).toEqual([first,first,first]);
+  expect(calls).toBe(2);
+
+  // Clearing the cache forces re-verification.
+  clearVerifiedTokenCache();
+  await authenticateMcp(mkReq(),env,auth);
+  expect(calls).toBe(3);
+ });
+ it("authenticates JSON-RPC batch tools/call once and dispatches calls in parallel",async()=>{
+  clearVerifiedTokenCache();
+  const exp=Math.floor(Date.now()/1000)+3600;
+  const token=fakeJwt(exp);
+  let verifyCalls=0;
+  const dispatched:string[]=[];
+  const mockEnv={
+   ...env,
+   AGENT_ROOMS:{
+    idFromName:(id:string)=>id as any,
+    get:()=>({
+     fetch:async(req:Request)=>{
+      const body=await req.json() as {name:string};
+      dispatched.push(body.name);
+      return Response.json({ok:true,tool:body.name});
+     }
+    })
+   }
+  } as unknown as Env;
+  const auth:Auth={
+   handler:async()=>new Response("ok"),
+   api:{
+    getSession:async()=>null,
+    verifyMegaSkillToken:async()=>{
+     verifyCalls++;
+     return {active:true,iss:"https://example.com/api/auth",aud:"https://example.com",sub:"user-1",exp,scope:MCP_SCOPE,client_id:"client-a"} as any;
+    }
+   }
+  };
+  const batch=[
+   {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"get_status",arguments:{}}},
+   {jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"list_skills",arguments:{}}}
+  ];
+  const req=new Request("https://example.com/",{
+   method:"POST",
+   headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",Authorization:"Bearer "+token},
+   body:JSON.stringify(batch)
+  });
+  const res=await mcpResponse(req,mockEnv,auth);
+  expect(res.status).toBe(200);
+  expect(verifyCalls).toBe(1);
+  expect(dispatched.sort()).toEqual(["get_status","list_skills"]);
+  const payload=await res.json() as any[];
+  expect(Array.isArray(payload)).toBe(true);
+  expect(payload).toHaveLength(2);
+  expect(payload.every(p=>p.result?.isError===false)).toBe(true);
  });
 });

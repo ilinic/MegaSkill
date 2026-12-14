@@ -1,4 +1,4 @@
-import {createAuth,browserUser,MCP_AUTH_SCOPES} from "./auth";
+import {createAuth,browserUser,clearVerifiedTokenCache,MCP_AUTH_SCOPES} from "./auth";
 import {mcpResponse} from "./mcp";
 import {page,ui} from "./pages";
 import {guides,sitemap} from "./guides";
@@ -32,6 +32,7 @@ async function route(req:Request,env:Env):Promise<Response>{
  if(p.startsWith("/api/auth/")){
   const suffix=p.slice("/api/auth".length);
   if(!authPaths.has(suffix)&&!/^\/callback\/(google|microsoft)$/.test(suffix))return new Response(null,{status:404});
+  if(suffix==="/sign-out"||suffix==="/oauth2/revoke"||suffix==="/oauth2/logout")clearVerifiedTokenCache();
   return auth.handler(req.method==="POST"&&req.body?new Request(req,{body:new Uint8Array(await readBytes(req,32768)).buffer}):req);
  }
  if(p==="/account"&&req.method==="GET"){
@@ -46,7 +47,7 @@ async function route(req:Request,env:Env):Promise<Response>{
   const user=await browserUser(req,auth);
   let result:unknown;
   if(p==="/api/pair"){const token=secret(),id=crypto.randomUUID();await env.DB.prepare("INSERT INTO ms_device(user_id,id,token_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET id=excluded.id, token_hash=excluded.token_hash, created_at=excluded.created_at").bind(user,id,await digest(token),Date.now()).run();result={token};}
-  else{await env.DB.prepare("DELETE FROM ms_device WHERE user_id=?").bind(user).run();result={revoked:true};}
+  else{clearVerifiedTokenCache();await env.DB.prepare("DELETE FROM ms_device WHERE user_id=?").bind(user).run();result={revoked:true};}
   await room(env,user).fetch(new Request("https://room.internal/revoke",{headers:{"X-User-Id":user}}));
   return json(result);
  }

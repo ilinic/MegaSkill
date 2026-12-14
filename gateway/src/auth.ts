@@ -3,7 +3,7 @@ import { createAuthEndpoint } from "better-auth/api";
 import { jwt } from "better-auth/plugins";
 import { getOAuthProviderApi, oauthProvider, type OAuthOptions, type Scope, type ActiveAccessTokenPayload } from "@better-auth/oauth-provider";
 import { z } from "zod";
-import { bearer, extensionOrigins, origin, PublicError, type Env } from "./types";
+import { bearer, digest, extensionOrigins, origin, PublicError, type Env } from "./types";
 
 export const MCP_SCOPE = "megaskill:use";
 // Owner decision 12 Dec 2026: connectors must not drop. With 5-minute access tokens, hosts such as ChatGPT
@@ -19,6 +19,61 @@ export const REFRESH_TOKEN_TTL = 365 * 24 * 60 * 60;
 // itself is not renewed by refreshes, so this is the longest a connector works without signing in again.
 export const SESSION_TTL = REFRESH_TOKEN_TTL;
 export const MCP_AUTH_SCOPES = [MCP_SCOPE, "offline_access"];
+
+// Short in-isolate cache of verified token identities (plain values only, never I/O promises)
+// to prevent concurrent MCP bursts from hammering D1 or hitting transient Better Auth verification races.
+const VERIFIED_CACHE_TTL_MS = 10_000;
+const MAX_VERIFIED_CACHE = 256;
+interface CachedIdentity {
+  userId: string;
+  clientId: string | null;
+  expiresAt: number;
+}
+const verifiedTokens = new Map<string, CachedIdentity>();
+
+export function clearVerifiedTokenCache(): void {
+  verifiedTokens.clear();
+}
+
+function getCachedIdentity(key: string): { userId: string; clientId: string | null } | null {
+  const entry = verifiedTokens.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    verifiedTokens.delete(key);
+    return null;
+  }
+  return { userId: entry.userId, clientId: entry.clientId };
+}
+
+function putCachedIdentity(key: string, identity: { userId: string; clientId: string | null }, tokenExpMs: number): void {
+  const expiresAt = Math.min(Date.now() + VERIFIED_CACHE_TTL_MS, tokenExpMs);
+  if (expiresAt <= Date.now()) return;
+  if (verifiedTokens.size >= MAX_VERIFIED_CACHE) {
+    const oldest = verifiedTokens.keys().next().value;
+    if (oldest !== undefined) verifiedTokens.delete(oldest);
+  }
+  verifiedTokens.set(key, { ...identity, expiresAt });
+}
+
+function isUnexpiredJwt(token: string): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return false;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    return typeof payload.exp === "number" && payload.exp * 1000 > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function isAuthRejection(error: unknown): boolean {
+  const failure = error as { status?: unknown; statusCode?: unknown; body?: { error?: unknown; code?: unknown } } | null;
+  const status = failure?.statusCode ?? failure?.status;
+  const oauthCode = failure?.body?.error ?? failure?.body?.code;
+  return status === 401 || status === "UNAUTHORIZED" || oauthCode === "invalid_token" || oauthCode === "INVALID_TOKEN";
+}
 
 // Reuse one configuration for schema generation, authorization and verification.
 export function authOptions(env: Env): BetterAuthOptions {
@@ -106,28 +161,45 @@ export async function createAuth(env: Env): Promise<Auth> {
 
 export async function authenticateMcp(request: Request, env: Env, auth: Auth): Promise<{ userId: string; clientId: string | null }> {
   const token = bearer(request);
-  let claims;
-  try { claims = await auth.api.verifyMegaSkillToken({ body: { token } }); }
-  catch (error) {
+  const base = origin(env);
+  const cacheKey = await digest(`${base}\0${token}`);
+  const cached = getCachedIdentity(cacheKey);
+  if (cached) return cached;
+
+  let claims: ActiveAccessTokenPayload;
+  try {
+    claims = await auth.api.verifyMegaSkillToken({ body: { token } });
+  } catch (error) {
     if (error instanceof PublicError) throw error;
-    // Better Auth API errors expose status/statusCode. Never interpret an
-    // unknown DB, adapter, or runtime exception as an expired credential.
-    const failure = error as {status?: unknown; statusCode?: unknown; body?: {error?: unknown; code?: unknown}} | null;
-    const status = failure?.statusCode ?? failure?.status;
-    const oauthCode = failure?.body?.error ?? failure?.body?.code;
-    if (status === 401 || status === "UNAUTHORIZED" || oauthCode === "invalid_token" || oauthCode === "INVALID_TOKEN")
-      throw new PublicError("AUTHENTICATION_REQUIRED", "Reconnect your MegaSkill account.", 401);
-    throw new PublicError("AUTH_TEMPORARY_UNAVAILABLE", "MegaSkill token verification is temporarily unavailable. Retry without reconnecting.", 503);
+    if (isAuthRejection(error) && isUnexpiredJwt(token)) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      try {
+        claims = await auth.api.verifyMegaSkillToken({ body: { token } });
+      } catch (retryError) {
+        if (retryError instanceof PublicError) throw retryError;
+        if (isAuthRejection(retryError))
+          throw new PublicError("AUTHENTICATION_REQUIRED", "Reconnect your MegaSkill account.", 401);
+        throw new PublicError("AUTH_TEMPORARY_UNAVAILABLE", "MegaSkill token verification is temporarily unavailable. Retry without reconnecting.", 503);
+      }
+    } else {
+      // Better Auth API errors expose status/statusCode. Never interpret an
+      // unknown DB, adapter, or runtime exception as an expired credential.
+      if (isAuthRejection(error))
+        throw new PublicError("AUTHENTICATION_REQUIRED", "Reconnect your MegaSkill account.", 401);
+      throw new PublicError("AUTH_TEMPORARY_UNAVAILABLE", "MegaSkill token verification is temporarily unavailable. Retry without reconnecting.", 503);
+    }
   }
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   const scopes = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
-  if (claims.cnf || claims.iss !== `${origin(env)}/api/auth` || !audiences.includes(origin(env)) ||
+  if (claims.cnf || claims.iss !== `${base}/api/auth` || !audiences.includes(base) ||
       typeof claims.sub !== "string" || !claims.sub || typeof claims.exp !== "number" || claims.exp * 1000 <= Date.now())
     throw new PublicError("AUTHENTICATION_REQUIRED", "The access token is not valid for MegaSkill.", 401);
   if (!scopes.includes(MCP_SCOPE)) throw new PublicError("INSUFFICIENT_SCOPE", "Authorize access to MegaSkill tools.", 403);
   const identity = claims as unknown as { client_id?: unknown; azp?: unknown };
   const id = identity.client_id ?? identity.azp;
-  return { userId: claims.sub, clientId: typeof id === "string" && id.length > 0 && id.length <= 1024 ? id : null };
+  const result = { userId: claims.sub, clientId: typeof id === "string" && id.length > 0 && id.length <= 1024 ? id : null };
+  putCachedIdentity(cacheKey, result, claims.exp * 1000);
+  return result;
 }
 
 export async function browserUser(request: Request, auth: Auth): Promise<string> {
