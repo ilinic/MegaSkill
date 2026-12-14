@@ -4,7 +4,7 @@
 
 MegaSkill is an open-source, local-first Model Context Protocol (MCP) server that gives AI agents persistent memory, a shared document knowledge base, and versioned research history across sessions. It automatically indexes Agent Skills and local documents, combines multilingual semantic vector search with full-text BM25 retrieval, and lets authorized agents retrieve and maintain knowledge without loading entire libraries into their context windows.
 
-Use MegaSkill with compatible MCP clients such as Codex, Claude Code, Gemini CLI and Antigravity. CPU embeddings, an embedded Lucene search engine and SQLite history run locally without a paid vector database or embedding API key. An optional local LLM can identify candidate research ideas in changed documents. An optional OAuth-enabled gateway connects compatible remote AI clients to managed knowledge libraries.
+Use MegaSkill with compatible MCP clients such as Codex, Claude Code, Gemini CLI and Antigravity. CPU embeddings, an embedded Lucene search engine and SQLite history run locally without a paid vector database or embedding API key. An optional local LLM organizes knowledge through document cards, contextual retrieval and bilingual search terms; the interactive search path does not require an LLM call. An optional OAuth-enabled gateway connects compatible remote AI clients to managed knowledge libraries.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Java 21+](https://img.shields.io/badge/Java-21%2B-orange)
@@ -40,7 +40,8 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 - **Search existing local folders:** index selected directories without copying or modifying their files. Connected folders are read-only and accessible through local MCP, not the remote gateway. See [connected folders](docs/CONNECTED-SOURCES.md).
 - **Temporal semantic search:** retrieve the observed state of a knowledge library at a past date, with source revision provenance. A separate historical Lucene index supports date-filtered hybrid search; an exact historical fallback is available. See [scaling and temporal retrieval](docs/SCALING.md).
 - **Research knowledge management:** track hypotheses, experiments, partial results, verified findings, rejected ideas and decisions as explicit versioned events. Agents can link events to document revisions.
-- **Optional local LLM analysis:** experimental CPU-based Qwen3/llama.cpp analysis of changed fragments on Windows x64 can propose hypotheses for review; it does not automatically verify discoveries.
+- **Contextual RAG and document cards:** optional local Qwen3/llama.cpp analysis creates concise document summaries, topics, types and bilingual Russian/English search terms per revision. Card embeddings and contextual BM25 improve retrieval while preserving verbatim source excerpts. Search works without the local LLM.
+- **Knowledge map and document organization:** the `get_knowledge_map` MCP tool gives agents a compact hierarchical overview of large libraries. Filter retrieval by document type and path; potentially superseded documents are retained, annotated and down-ranked rather than deleted.
 - **Responsive incremental indexing:** priority queues favor agent writes and recently read files, while background and historical indexing yield to foreground work. Embedded document catalogs support cursor pagination.
 
 - **[Document and idea history](docs/HISTORY.md):** compare revisions, search an earlier snapshot, restore UTF-8 text as a new revision and keep an independent timeline of research decisions. History stays in a local SQLite database. Deleted documents remain accessible to authorized history readers.
@@ -74,7 +75,8 @@ flowchart LR
     B --> F[CPU embeddings + Lucene hybrid search]
     B --> H[SQLite revisions and idea history]
     H --> I[Temporal search index]
-    H --> J[Optional local LLM analysis]
+    H --> J[Optional local LLM document cards]
+    J --> F
     F -->|Relevant excerpts| B
 ~~~
 
@@ -93,6 +95,7 @@ The gateway routes authorized requests to the local agent; it does not host the 
 - [Versioned document history and research idea tracking](docs/HISTORY.md)
 - [Temporal semantic search and large-corpus indexing](docs/SCALING.md)
 - [Connected local folders and optional local LLM analysis](docs/CONNECTED-SOURCES.md)
+- [MegaSkill v2 design: document cards, contextual retrieval and knowledge maps](docs/MEGASKILL_V2_TZ.md)
 
 ## Developer handoff
 Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
@@ -133,6 +136,8 @@ See [gateway deployment instructions](gateway/README.md). After deploy, sign in 
 ## Tools
 
 History tools include get_history, get_version, compare_versions, search_at_date, restore_version, get_knowledge_history and record_knowledge_event. See the [history guide](docs/HISTORY.md) for examples, backup, privacy and limitations. The first scan establishes a baseline. Earlier revisions cannot be inferred from file dates. `get_history` tracks automatic document revisions, whereas `get_knowledge_history` and `record_knowledge_event` manage an explicit timeline of idea statuses (link significant hypotheses, experiments or decisions written with `write_document` by citing the returned `path` and `revision`; skip routine edits).
+
+The `get_knowledge_map` tool returns a compact hierarchical overview with document types, directory groups, bilingual terms and highlights. `search_knowledge` supports document-type and path-prefix filters and optional exclusion of superseded documents.
 
 Other tools include list_skills, get_skill, list_documents, search_knowledge, read_document, create_skill, write_document, delete_document, get_status. Write create/replace/append use version checks; binary files are copied or edited locally by the user; index updates asynchronously. All returned paths are relative to the skill folder, exactly as tools accept them. Search returns path, hash, UTF-16 character offset in extracted text (not PDF page number) and `matched_by` (semantic and/or keyword). Queries longer than the 512-token model window are truncated for the semantic part. Concurrent internal edits serialized, external editors do not honor these locks. Never blindly retry a timed-out write.
 
