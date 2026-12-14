@@ -46,6 +46,8 @@ class LocalModelTest {
   assertEquals("MegaSkill v2 architecture spec.",card.contextHeader());
   assertTrue(LocalModel.hasMixedScriptWord("мorfологический анализ"));
   assertFalse(LocalModel.hasMixedScriptWord("LLM-инференс"));
+  var bi=LocalModel.parseCard("{\"doc_type\":\"note\",\"topic\":\"Cache\",\"summary\":\"Тест.\",\"terms_ru\":[\"кэш\",\"...\"],\"terms_en\":[\"cache\",\"кэш\"]}");
+  assertEquals(java.util.List.of("кэш","cache"),bi.terms());
   assertEquals("other",LocalModel.parseCard("{\"doc_type\":\"weird\",\"summary\":\"Fallback works.\"}").docType());
   assertThrows(IllegalArgumentException.class,()->LocalModel.parseCard("not json at all"));
   assertNull(LocalModel.parseSupersede("DISTINCT.\n"));
