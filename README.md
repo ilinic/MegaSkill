@@ -1,8 +1,10 @@
-# MegaSkill — Local AI Agent Knowledge Base & MCP Semantic Search
+# MegaSkill — Open-Source AI Agent Memory, Local RAG & MCP Knowledge Base
 
-**Give your Agent Skills a knowledge base that grows with every project.**
+**Persistent, searchable knowledge for AI agents, coding assistants and research agents — stored on your own computer.**
 
-MegaSkill is an open-source local RAG and persistent agent knowledge system with automatic document indexing, CPU embeddings and hybrid vector search. Share a growing document library across compatible MCP clients without a paid vector store or embedding API key.
+MegaSkill is an open-source, local-first Model Context Protocol (MCP) server that gives AI agents persistent memory, a shared document knowledge base, and versioned research history across sessions. It automatically indexes Agent Skills and local documents, combines multilingual semantic vector search with full-text BM25 retrieval, and lets authorized agents retrieve and maintain knowledge without loading entire libraries into their context windows.
+
+Use MegaSkill with compatible MCP clients such as Codex, Claude Code, Gemini CLI and Antigravity. CPU embeddings, an embedded Lucene search engine and SQLite history run locally without a paid vector database or embedding API key. An optional local LLM can identify candidate research ideas in changed documents. An optional OAuth-enabled gateway connects compatible remote AI clients to managed knowledge libraries.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Java 21+](https://img.shields.io/badge/Java-21%2B-orange)
@@ -34,6 +36,13 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 
 ### Key capabilities
 
+- **Persistent AI agent memory:** retain project context, research, technical decisions and evidence across conversations; share managed knowledge among authorized agents through MCP.
+- **Search existing local folders:** index selected directories without copying or modifying their files. Connected folders are read-only and accessible through local MCP, not the remote gateway. See [connected folders](docs/CONNECTED-SOURCES.md).
+- **Temporal semantic search:** retrieve the observed state of a knowledge library at a past date, with source revision provenance. A separate historical Lucene index supports date-filtered hybrid search; an exact historical fallback is available. See [scaling and temporal retrieval](docs/SCALING.md).
+- **Research knowledge management:** track hypotheses, experiments, partial results, verified findings, rejected ideas and decisions as explicit versioned events. Agents can link events to document revisions.
+- **Optional local LLM analysis:** experimental CPU-based Qwen3/llama.cpp analysis of changed fragments on Windows x64 can propose hypotheses for review; it does not automatically verify discoveries.
+- **Responsive incremental indexing:** priority queues favor agent writes and recently read files, while background and historical indexing yield to foreground work. Embedded document catalogs support cursor pagination.
+
 - **[Document and idea history](docs/HISTORY.md):** compare revisions, search an earlier snapshot, restore UTF-8 text as a new revision and keep an independent timeline of research decisions. History stays in a local SQLite database. Deleted documents remain accessible to authorized history readers.
 
 - **Growing knowledge library:** no artificial total-corpus quota; actual capacity depends on hardware and index limits.
@@ -43,6 +52,16 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 - **Reusable across AI clients:** local MCP over stdio or an optional OAuth-enabled Cloudflare gateway for remote MCP clients.
 - **Agent-maintained knowledge:** version-checked creation, editing and deletion of text documents.
 
+## Use cases for AI agents
+
+| Use case | How MegaSkill helps |
+| --- | --- |
+| AI coding assistant memory | Retrieve project architecture, decisions, specifications and lessons across sessions. |
+| Multi-agent research | Share sources, findings and experiments through a persistent managed library. |
+| Local document search and RAG | Search notes, manuals, PDFs and supported documents using semantic and keyword retrieval. |
+| Agent Skills knowledge base | Keep SKILL.md instructions concise while retrieving supporting knowledge on demand. |
+| Scientific and engineering research | Record hypotheses and evidence, compare revisions and search previous knowledge states. |
+
 ## How it works
 
 ~~~mermaid
@@ -50,12 +69,16 @@ flowchart LR
     A[Local AI client] -->|MCP| B[Local Java agent]
     C[Remote AI client] -->|OAuth / MCP| D[Cloudflare gateway]
     D -->|Outbound relay| B
-    E[Local skill folders and documents] -->|Watch and index| B
-    B --> F[CPU embeddings + Lucene index]
+    E[Managed Agent Skills and documents] -->|Watch and index| B
+    G[Connected local folders] -->|Read-only local access| B
+    B --> F[CPU embeddings + Lucene hybrid search]
+    B --> H[SQLite revisions and idea history]
+    H --> I[Temporal search index]
+    H --> J[Optional local LLM analysis]
     F -->|Relevant excerpts| B
 ~~~
 
-The gateway routes authorized requests to the local agent; it does not host the document corpus. Retrieved passages travel to the requesting AI, through the gateway for remote clients.
+The gateway routes authorized requests to the local agent; it does not host the document corpus. Retrieved passages travel to the requesting AI, through the gateway for remote clients. Connected local folders and their archived contents are not exposed through the remote gateway. Document history starts with the first observed revision; it cannot reconstruct changes made before indexing.
 
 **Project status:** early working implementation, version 0.1.0. Windows setup, local retrieval and a paired OpenAI MCP client have been exercised; broader interoperability, security and large-library benchmarks remain open. See [verified results and roadmap](docs/ROADMAP.md).
 
@@ -67,6 +90,9 @@ The gateway routes authorized requests to the local agent; it does not host the 
 - [Open-source MCP knowledge base server for AI agents](docs/mcp-knowledge-base.md)
 - [Automatic document indexing with local multilingual embeddings](docs/local-embeddings.md)
 - [A local alternative to managed cloud vector stores](docs/vector-store-alternative.md)
+- [Versioned document history and research idea tracking](docs/HISTORY.md)
+- [Temporal semantic search and large-corpus indexing](docs/SCALING.md)
+- [Connected local folders and optional local LLM analysis](docs/CONNECTED-SOURCES.md)
 
 ## Developer handoff
 Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
