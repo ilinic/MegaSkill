@@ -100,6 +100,35 @@ describe("gateway boundaries",()=>{
   await authenticateMcp(mkReq(),env,auth);
   expect(calls).toBe(3);
  });
+ it("requires bearer auth on all MCP POST methods including initialize and tools/list",async()=>{
+  clearVerifiedTokenCache();
+  const exp=Math.floor(Date.now()/1000)+3600;
+  const token=fakeJwt(exp);
+  const auth:Auth={
+   handler:async()=>new Response("ok"),
+   api:{
+    getSession:async()=>null,
+    verifyMegaSkillToken:async()=>({active:true,iss:"https://example.com/api/auth",aud:"https://example.com",sub:"user-1",exp,scope:MCP_SCOPE,client_id:"client-a"} as any)
+   }
+  };
+  for(const method of ["initialize","tools/list"]){
+   const unauthReq=new Request("https://example.com/",{
+    method:"POST",
+    headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream"},
+    body:JSON.stringify({jsonrpc:"2.0",id:1,method,params:{}})
+   });
+   const unauthRes=await mcpResponse(unauthReq,env,auth);
+   expect(unauthRes.status).toBe(401);
+   expect(unauthRes.headers.get("WWW-Authenticate")).toContain("oauth-protected-resource");
+  }
+  const listReq=new Request("https://example.com/",{
+   method:"POST",
+   headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",Authorization:"Bearer "+token},
+   body:JSON.stringify({jsonrpc:"2.0",id:2,method:"tools/list",params:{}})
+  });
+  const listRes=await mcpResponse(listReq,env,auth);
+  expect(listRes.status).toBe(200);
+ });
  it("authenticates JSON-RPC batch tools/call once and dispatches calls in parallel",async()=>{
   clearVerifiedTokenCache();
   const exp=Math.floor(Date.now()/1000)+3600;
