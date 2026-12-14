@@ -89,6 +89,10 @@ class QualityReviewTest {
         JsonNode failed=Main.JSON.readTree(report.toFile()).path("files").get(0);
         assertEquals("TEXT_TOO_LARGE",failed.path("reason").asText());
         assertEquals("lab/data.md",failed.path("source").asText());
+        Path log=temp.resolve("home/index-errors.log");
+        String logText=Files.readString(log);
+        assertTrue(logText.contains(file.toAbsolutePath().toString()),logText);
+        assertTrue(logText.contains("TEXT_TOO_LARGE"),logText);
         fullScan();
         assertEquals(failed,Main.JSON.readTree(report.toFile()).path("files").get(0));
         k.close();k=null;
@@ -98,6 +102,8 @@ class QualityReviewTest {
         Files.writeString(file,"recovered apple");
         fullScan();
         assertEquals(0,Main.JSON.readTree(report.toFile()).path("count").asInt());
+        assertTrue(Files.readString(log).contains("No indexing errors recorded."));
+        assertFalse(Files.readString(log).contains(file.toAbsolutePath().toString()));
         assertEquals("recovered apple",search("apple").at("/0/text").asText());
     }
 

@@ -57,6 +57,7 @@ final class DesktopTray implements AutoCloseable {
   menu.setUI(new BasicPopupMenuUI());menu.setBackground(Color.WHITE);
   menu.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0xCCCCCC)),BorderFactory.createEmptyBorder(4,0,4,0)));
   menu.add(new Item("Open knowledge folder",()->openPath(root)));
+  menu.add(new Item("Open indexing errors",this::openIndexErrors));
   menu.add(new Item("Account and status...",this::showWindow));
   menu.add(new Line());
   menu.add(new Item("Exit",exit));
@@ -203,7 +204,8 @@ final class DesktopTray implements AutoCloseable {
   JPanel buttons=new JPanel(new FlowLayout(FlowLayout.LEFT,0,0));
   buttons.add(button("Open account page",()->browse(Main.DEFAULT_GATEWAY+"/account")));buttons.add(Box.createHorizontalStrut(8));
   buttons.add(button("Open knowledge folder",()->openPath(root)));buttons.add(Box.createHorizontalStrut(8));
-  buttons.add(button("Open log",()->openPath(home.resolve("agent.log"))));
+  buttons.add(button("Open log",()->openPath(home.resolve("agent.log"))));buttons.add(Box.createHorizontalStrut(8));
+  buttons.add(button("Indexing errors",this::openIndexErrors));buttons.add(Box.createHorizontalStrut(8));
   buttons.add(button("Diagnostics",()->openPath(home.resolve("diagnostics"))));
   c.gridy=row++;c.insets=new Insets(10,0,0,0);p.add(buttons,c);
   c.gridy=row++;p.add(new JSeparator(),c);
@@ -285,6 +287,12 @@ final class DesktopTray implements AutoCloseable {
   if(window.getPreferredSize().width>window.getWidth())window.pack();
  }
  private void browse(String url){try{Desktop.getDesktop().browse(URI.create(url));}catch(Exception e){showMessage("Open this address in your browser: "+url,true);}}
+ private void openIndexErrors(){
+  Path report=home.resolve("index-errors.log");
+  if(!Files.isRegularFile(report)){showMessage("Indexing error log is not available yet. It is created during indexing.",true);return;}
+  try{if(System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win"))new ProcessBuilder("notepad.exe",report.toString()).start();else Desktop.getDesktop().open(report.toFile());}
+  catch(Exception e){showMessage("Cannot open "+report,true);}
+ }
  private void openPath(Path p){try{Desktop.getDesktop().open(p.toFile());}catch(Exception e){showMessage("Cannot open "+p,true);}}
  @Override public synchronized void close(){
   if(closed)return;closed=true;

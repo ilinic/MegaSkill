@@ -29,7 +29,7 @@ final class Knowledge implements AutoCloseable {
  final AnalysisWorker analysis;
  final TemporalIndex temporal;
  final Path root;final Embedder embeddings;
- private final Path indexErrorReport,retryErrorRequest;
+ private final Path indexErrorReport,indexErrorLog,retryErrorRequest;
  final StandardAnalyzer analyzer=new StandardAnalyzer();
  // Query-side only: drop English/Russian function words so BM25 does not reward "the", "of", "как".
  // The index analyzer is unchanged, so existing indexes stay valid.
@@ -76,7 +76,7 @@ final class Knowledge implements AutoCloseable {
 
  Knowledge(Path root,Path home)throws Exception{
   Files.createDirectories(root);Files.createDirectories(home);this.root=root.toRealPath();
-  indexErrorReport=home.resolve("index-errors.json");retryErrorRequest=home.resolve("retry-index-errors");
+  indexErrorReport=home.resolve("index-errors.json");indexErrorLog=home.resolve("index-errors.log");retryErrorRequest=home.resolve("retry-index-errors");
   folders=new FolderSettings(home,this.root);
   embeddings=new Embedder(home);
   history=new History(home,this.root,embeddings::tokens);
@@ -633,8 +633,37 @@ final class Knowledge implements AutoCloseable {
    Main.JSON.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(),report);
    try{Files.move(tmp,indexErrorReport,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
    catch(AtomicMoveNotSupportedException e){Files.move(tmp,indexErrorReport,StandardCopyOption.REPLACE_EXISTING);}
+   writeIndexErrorLog(entries);
   }catch(Exception e){System.err.println("Cannot write local index error report ("+e.getClass().getSimpleName()+")");}
   finally{if(tmp!=null)try{Files.deleteIfExists(tmp);}catch(IOException ignored){}}
+ }
+ private void writeIndexErrorLog(JsonNode entries)throws IOException{
+  StringBuilder log=new StringBuilder("MegaSkill - Indexing errors\n");
+  log.append("Files requiring attention: ").append(entries.size()).append("\n\n");
+  if(entries.isEmpty())log.append("No indexing errors recorded.\n");
+  for(var entry:entries){
+   String source=entry.path("source").asText(),reason=entry.path("reason").asText();
+   String path=source;int slash=source.indexOf('/');
+   if(slash>0)try{path=doc(source.substring(0,slash),source.substring(slash+1)).toAbsolutePath().toString();}catch(Exception ignored){}
+   log.append("File: ").append(path).append('\n')
+      .append("Reason: ").append(switch(reason){
+       case "FILE_TOO_LARGE"->"File exceeds the 128 MiB indexing limit";
+       case "PASSWORD_PROTECTED"->"Password-protected document";
+       case "TEXT_TOO_LARGE"->"Extracted text exceeds the indexing limit";
+       case "UNSUPPORTED"->"Unsupported file type";
+       default->"Indexing failed; retry on a full scan";
+      }).append(" (").append(reason).append(")\n")
+      .append("Size: ").append(entry.path("size_bytes").asLong()).append(" bytes\n")
+      .append("Exception: ").append(entry.path("exception").asText()).append('\n')
+      .append("Failed at: ").append(java.time.Instant.ofEpochMilli(entry.path("failed_at_ms").asLong()).atZone(java.time.ZoneId.systemDefault())).append("\n\n");
+  }
+  log.append("Permanent errors are skipped until the file changes or a retry is explicitly requested.\n");
+  Path tmp=Files.createTempFile(indexErrorLog.getParent(),"index-errors-",".tmp");
+  try{
+   Files.writeString(tmp,log.toString());
+   try{Files.move(tmp,indexErrorLog,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
+   catch(AtomicMoveNotSupportedException e){Files.move(tmp,indexErrorLog,StandardCopyOption.REPLACE_EXISTING);}
+  }finally{Files.deleteIfExists(tmp);}
  }
  private Document base(String id,String skill,String hash,String kind){
   Document d=new Document();d.add(new StringField("source",id,Field.Store.YES));d.add(new StringField("skill",skill,Field.Store.YES));d.add(new StringField("kind",kind,Field.Store.NO));d.add(new StoredField("version",hash));return d;
