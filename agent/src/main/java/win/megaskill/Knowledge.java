@@ -488,6 +488,14 @@ final class Knowledge implements AutoCloseable {
   scanRequested.set(true);
   wakeWorker();
  }
+ private static String readSkillPreview(Path f){
+  try(Reader r=Files.newBufferedReader(f)){char[] buf=new char[600];int n=r.read(buf);return n<0?"":new String(buf,0,n);}
+  catch(Exception previewErr){return "[preview unavailable: "+previewErr.getClass().getSimpleName()+"]";}
+ }
+ private static Query parseOptionalQuery(String field,String text,org.apache.lucene.analysis.Analyzer analyzer){
+  try{return new QueryParser(field,analyzer).parse(QueryParser.escape(text));}
+  catch(Exception ignored){return null;}
+ }
  private void error(String msg){error(msg,null);}
  private void error(String msg,Exception cause){
   errors++;
@@ -688,14 +696,25 @@ final class Knowledge implements AutoCloseable {
   if(!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text))throw new IllegalArgumentException("Invalid Unicode");
   if(!create)beforeChange(skill,p,expected);
   Filesafe.write(p,text,create,expected);
+  String relPath=inSkill(relative(p),skill);
+  String hash;
   try{
-   String hash=Filesafe.sha(text);
+   hash=Filesafe.sha(text);
    Filesafe.version(p,hash);
+  }catch(Exception prepErr){
+   try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception ignored){}
+   return Map.of("error","OUTCOME_UNKNOWN: file was written but post-write verification failed; reread document and history before retrying","skill",skill,"path",relPath,"status","OUTCOME_UNKNOWN");
+  }
+  try{
    var v=capture(skill,p,hash,text,action,author,restored);
    indexQueue.markActiveDir(p.getParent());
-   return Map.of("skill",skill,"path",inSkill(relative(p),skill),"version",hash,
+   return Map.of("skill",skill,"path",relPath,"version",hash,
                  "revision",v.id(),"observed_at",History.instant(v.time()),"index_pending",true);
-  }finally{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}
+  }catch(Exception histErr){
+   try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception ignored){}
+   String diskVersion=Files.isRegularFile(p)?Filesafe.sha(p):hash;
+   return Map.of("error","HISTORY_PENDING: file updated on disk but history recording failed; reread document and history before retrying","skill",skill,"path",relPath,"version",diskVersion,"status","HISTORY_PENDING");
+  }
  }
  private Object restore(String skill,Path p,JsonNode a)throws Exception{
   String path=inSkill(relative(p),skill);

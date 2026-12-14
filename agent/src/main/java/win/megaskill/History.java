@@ -259,7 +259,7 @@ final class History implements AutoCloseable {
         try(var c=open()) { return revision(c,skill,path,id); }
     }
 
-    private static String slice(String s,int offset,int limit) {
+    static String slice(String s,int offset,int limit) {
         int start=Math.min(offset,s.length());
         if(start<s.length() && Character.isLowSurrogate(s.charAt(start))) throw new IllegalArgumentException("Offset splits a character");
         int end=start+Math.min(limit,s.length()-start);
