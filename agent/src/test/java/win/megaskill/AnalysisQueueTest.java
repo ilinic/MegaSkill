@@ -78,4 +78,52 @@ class AnalysisQueueTest {
    assertNull(h.nextAnalysis(java.util.List.of()));
   }
  }
+ @Test void buildsDocumentCardsDetectsSupersedeAndBuildsKnowledgeMap()throws Exception{
+  Path lib=Files.createDirectories(temp.resolve("lib4")),home=Files.createDirectories(temp.resolve("home4"));
+  Path file=Files.writeString(lib.resolve("doc.md"),"# Draft\n\nInitial design.");
+  var attrs=Files.readAttributes(file,BasicFileAttributes.class);
+  try(var h=new History(home,lib,String::length)){
+   h.record("folder-ext1","books/guide.pdf",Filesafe.sha("Guide text"),"Guide text",attrs,"scan","filesystem",null,true);
+   var oldHead=h.record("lab","specs/v1.md",Filesafe.sha("# V1\n\nOld spec details."),
+       "# V1\n\nOld spec details.",attrs,"scan","filesystem",null,true);
+   var job1=h.nextCardJob(java.util.List.of("folder-ext1"));
+   assertNotNull(job1);
+   assertEquals("lab",job1.skill());
+   assertEquals("specs/v1.md",job1.path());
+   float[] v=new float[Embedder.DIM]; v[0]=1;
+   assertEquals(1,h.saveDocumentCard(job1,new LocalModel.CardDraft("spec","Lab Spec","Old spec.",java.util.List.of("spec","спека"),"Lab v1 spec."),v));
+
+   // Deferred card stops after MAX_ANALYSIS_RETRIES for the same revision, resets on new revision.
+   var jobFolder=h.nextCardJob(java.util.List.of("folder-ext1"));
+   assertNotNull(jobFolder);
+   assertEquals("folder-ext1",jobFolder.skill());
+   for(int i=0;i<History.MAX_ANALYSIS_RETRIES;i++)h.deferDocumentCard(jobFolder);
+   assertNull(h.nextCardJob(java.util.List.of("folder-ext1")));
+   h.record("folder-ext1","books/guide.pdf",Filesafe.sha("Updated guide"),"Updated guide",attrs,"scan","filesystem",null,true);
+   assertNotNull(h.nextCardJob(java.util.List.of("folder-ext1")));
+
+   // Newer spec finds old one as supersede candidate and marks it superseded.
+   var newHead=h.record("lab","specs/v2.md",Filesafe.sha("# V2\n\nUpdated spec details."),
+       "# V2\n\nUpdated spec details.",attrs,"scan","filesystem",null,true);
+   var job2=h.nextCardJob(java.util.List.of());
+   assertNotNull(job2);
+   assertEquals("specs/v2.md",job2.path());
+   h.saveDocumentCard(job2,new LocalModel.CardDraft("spec","Lab Spec v2","Updated spec.",java.util.List.of("spec","обновление"),"Lab v2 spec."),v);
+   var cands=h.findSupersedeCandidates(newHead.document(),newHead.id(),"lab",v,2);
+   assertEquals(1,cands.size());
+   assertEquals(oldHead.document(),cands.getFirst().document());
+   assertTrue(h.markSuperseded(oldHead.document(),newHead.document(),"specs/v2.md","Replaced by v2"));
+   var oldCard=h.documentCard(oldHead.document());
+   assertNotNull(oldCard);
+   assertEquals("specs/v2.md",oldCard.supersededByPath());
+
+   // Knowledge map groups specs and omits superseded from active highlights.
+   var map=Main.JSON.valueToTree(h.knowledgeMap("lab",null,null,10,3));
+   assertEquals(2,map.path("total_documents").asInt());
+   assertEquals(2,map.path("carded_documents").asInt());
+   assertEquals(1,map.path("superseded_documents").asInt());
+   assertEquals(1,map.at("/groups/0/active_documents").asInt());
+   assertEquals("specs/v2.md",map.at("/groups/0/highlights/0/path").asText());
+  }
+ }
 }

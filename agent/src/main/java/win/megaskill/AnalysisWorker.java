@@ -5,12 +5,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
-/** Background candidate extraction. Durable progress lives with document revisions in History. */
+/** Background document-card organization (1 call per document revision). */
 final class AnalysisWorker implements AutoCloseable {
     private final History history;
     private final FolderSettings folders;
     private final Path home;
+    private final Embedder embeddings;
+    private final BiConsumer<String,String> onCardUpdated;
     private final ScheduledExecutorService executor=Executors.newSingleThreadScheduledExecutor(r->{
         Thread t=new Thread(r,"megaskill-local-analysis");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;
     });
@@ -20,7 +23,11 @@ final class AnalysisWorker implements AutoCloseable {
     private volatile String status="Disabled";
     private volatile long retryAt;
     AnalysisWorker(History h,FolderSettings f,Path home){
-        history=h;folders=f;this.home=home;
+        this(h,f,home,null,(s,p)->{});
+    }
+    AnalysisWorker(History h,FolderSettings f,Path home,Embedder embeddings,BiConsumer<String,String> onCardUpdated){
+        history=h;folders=f;this.home=home;this.embeddings=embeddings;
+        this.onCardUpdated=onCardUpdated!=null?onCardUpdated:(s,p)->{};
         executor.scheduleWithFixedDelay(this::tick,1,2,TimeUnit.SECONDS);
     }
     String status(){return status;}
@@ -51,23 +58,58 @@ final class AnalysisWorker implements AutoCloseable {
             }
             var cfg=folders.get();
             List<String> analysisFolders=cfg.localModelFolders()?cfg.sources().stream().map(FolderSettings.Source::id).toList():List.of();
-            var job=history.nextAnalysis(analysisFolders);
+            var job=history.nextCardJob(analysisFolders);
             if(job==null){
                 status="Up to date";
                 LocalModel idle=model.get();if(idle!=null)idle.stopIfIdle(LocalModel.IDLE_UNLOAD_MS);
                 return;
             }
-            String candidate=null;
-            if(interesting(job.body())){
-                status="Analyzing (first use downloads the model)";
-                LocalModel m=model.updateAndGet(old->old==null?new LocalModel(home):old);
-                if(!folders.get().localModel()||closed)return;
-                try(var trace=PerfLog.background("analysis.local","");var span=PerfLog.span("analysis.inference");var watch=PerfLog.watch("analysis.inference")){candidate=m.analyze(job.body());}catch(IllegalArgumentException badOutput){history.deferAnalysis(job);status="Candidate deferred: invalid model output";return;}
-            }
             if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())return;
             if(job.skill().startsWith(FolderSettings.PREFIX)&&folders.get().get(job.skill())==null)return;
-            history.finishAnalysis(job,candidate);
-            status="Working";
+            LocalModel.CardDraft draft;
+            if(job.sample().isBlank()){
+                draft=new LocalModel.CardDraft(History.inferHeuristicType(job.path()),"", "Empty document: "+job.path(),List.of(),job.path());
+            }else{
+                status="Organizing documents (first use downloads the model)";
+                LocalModel m=model.updateAndGet(old->old==null?new LocalModel(home):old);
+                if(!folders.get().localModel()||closed)return;
+                try(var trace=PerfLog.background("analysis.local","");var span=PerfLog.span("analysis.card");var watch=PerfLog.watch("analysis.card")){
+                    draft=m.extractCard(job.path(),job.sample());
+                }catch(IllegalArgumentException badOutput){
+                    history.deferDocumentCard(job);
+                    status="Card deferred: invalid model output";
+                    return;
+                }
+            }
+            float[] cardVector=null;
+            if(embeddings!=null&&!job.sample().isBlank()){
+                StringBuilder cardText=new StringBuilder();
+                cardText.append('[').append(draft.docType()).append("] ");
+                if(!draft.topic().isBlank())cardText.append(draft.topic()).append(". ");
+                cardText.append(draft.summary());
+                if(!draft.terms().isEmpty())cardText.append(' ').append(String.join(", ",draft.terms()));
+                cardVector=embeddings.embedBackground(List.of("passage: "+cardText),
+                    ()->closed||!folders.get().localModel()||Thread.currentThread().isInterrupted()).getFirst();
+            }
+            if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())return;
+            history.saveDocumentCard(job,draft,cardVector);
+            onCardUpdated.accept(job.skill(),job.path());
+
+            if(cardVector!=null&&!job.sample().isBlank()){
+                LocalModel m=model.get();
+                if(m!=null){
+                    for(var cand:history.findSupersedeCandidates(job.document(),job.revision(),job.skill(),cardVector,2)){
+                        if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())break;
+                        try(var trace=PerfLog.background("analysis.local","");var span=PerfLog.span("analysis.supersede");var watch=PerfLog.watch("analysis.supersede")){
+                            String reason=m.checkSupersede(cand.path(),cand.summary(),job.path(),draft.summary());
+                            if(reason!=null&&history.markSuperseded(cand.document(),job.document(),job.path(),reason)){
+                                onCardUpdated.accept(job.skill(),cand.path());
+                            }
+                        }catch(IllegalArgumentException ignored){}
+                    }
+                }
+            }
+            status="Organizing documents";
         }catch(InterruptedException e){Thread.currentThread().interrupt();}
         catch(Exception e){
             if(!closed&&folders.get().localModel()){

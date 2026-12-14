@@ -62,6 +62,30 @@ final class History implements AutoCloseable {
             st.execute("CREATE TABLE IF NOT EXISTS analysis_done(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
             st.execute("CREATE TABLE IF NOT EXISTS analysis_candidates(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), idea TEXT NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
             st.execute("CREATE TABLE IF NOT EXISTS analysis_retry(revision INTEGER NOT NULL REFERENCES versions(id), chunk INTEGER NOT NULL REFERENCES chunks(id), attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(revision,chunk)) WITHOUT ROWID");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS document_cards(
+                  document INTEGER PRIMARY KEY REFERENCES documents(id),
+                  revision INTEGER NOT NULL REFERENCES versions(id),
+                  card_version INTEGER NOT NULL DEFAULT 1,
+                  doc_type TEXT NOT NULL,
+                  topic TEXT NOT NULL,
+                  summary TEXT NOT NULL,
+                  terms TEXT NOT NULL,
+                  context_header TEXT NOT NULL,
+                  vector BLOB,
+                  superseded_by_document INTEGER REFERENCES documents(id),
+                  superseded_by_path TEXT,
+                  superseded_reason TEXT,
+                  updated INTEGER NOT NULL)
+                """);
+            st.execute("CREATE INDEX IF NOT EXISTS card_active ON document_cards(revision,superseded_by_document)");
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS document_card_retry(
+                  document INTEGER PRIMARY KEY REFERENCES documents(id),
+                  revision INTEGER NOT NULL REFERENCES versions(id),
+                  attempts INTEGER NOT NULL,
+                  retry_at INTEGER NOT NULL)
+                """);
         } catch(Exception e) { writer.close(); throw e; }
         try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);}catch(Exception e){writer.close();throw e;}
     }
@@ -427,6 +451,281 @@ final class History implements AutoCloseable {
         update(writer,"DELETE FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);
     }}}
     static final int MAX_ANALYSIS_RETRIES=3;
+    record DocumentCard(long document,int revision,int cardVersion,String docType,String topic,String summary,
+                        List<String> terms,String contextHeader,float[] vector,Long supersededByDocument,
+                        String supersededByPath,String supersededReason,long updated) {
+        String contextText() {
+            StringBuilder sb=new StringBuilder();
+            sb.append('[').append(docType).append("] ");
+            if(!topic.isBlank())sb.append(topic).append(". ");
+            if(!contextHeader.isBlank())sb.append(contextHeader);
+            if(!terms.isEmpty())sb.append(' ').append(String.join(", ",terms));
+            return sb.toString().strip();
+        }
+    }
+    record CardJob(long document,int revision,String skill,String path,String sample) {}
+    record SimilarCard(long document,int revision,String path,String docType,String topic,String summary,double similarity) {}
+
+    static String inferHeuristicType(String path) {
+        String p=(path==null?"":path).toLowerCase(Locale.ROOT);
+        int dot=p.lastIndexOf('.');
+        String ext=dot>=0&&dot>p.lastIndexOf('/')?p.substring(dot+1):"";
+        if(ext.equals("log"))return "log";
+        if(Set.of("java","py","js","ts","c","cpp","h","sql").contains(ext))return "code";
+        if(p.contains("/archive")||p.startsWith("archive/")||p.contains("/old/")||p.contains("/legacy/"))return "archive";
+        if(p.contains("spec")||p.contains("_tz")||p.contains("-tz")||p.contains("/tz")||p.contains("architecture")||p.contains("adr")||p.contains("rfc"))return "spec";
+        if(Set.of("epub","mobi","djvu").contains(ext)||(Set.of("pdf","docx","doc","rtf","odt").contains(ext)&&(p.contains("book")||p.contains("manual")||p.contains("textbook"))))return "book";
+        if(ext.equals("pdf"))return "paper";
+        if(Set.of("md","txt","rst","adoc","docx","doc","rtf","odt","html","htm").contains(ext))return "note";
+        return "other";
+    }
+
+    private static String buildSample(List<String> bodies) {
+        if(bodies.isEmpty())return "";
+        List<String> headings=new ArrayList<>();
+        StringBuilder head=new StringBuilder();
+        for(String b:bodies) {
+            if(b==null)continue;
+            for(String line:b.split("\\R")) {
+                String s=line.strip();
+                if(s.startsWith("#")&&s.length()<=120&&headings.size()<10)headings.add(s);
+            }
+            if(head.length()<2200)head.append(b);
+        }
+        String headText=head.length()>2200?head.substring(0,2200):head.toString();
+        String tail=bodies.size()>1?bodies.getLast():"";
+        if(tail.length()>800)tail=tail.substring(tail.length()-800);
+        StringBuilder out=new StringBuilder();
+        if(!headings.isEmpty())out.append("Headings:\n").append(String.join("\n",headings)).append("\n\n");
+        out.append(headText);
+        if(!tail.isBlank()&&!headText.contains(tail))out.append("\n...\n").append(tail);
+        return out.toString().strip();
+    }
+
+    private static List<String> parseTermsJson(String raw) {
+        if(raw==null||raw.isBlank())return List.of();
+        try {
+            JsonNode n=Main.JSON.readTree(raw);
+            if(!n.isArray())return List.of();
+            List<String> out=new ArrayList<>();
+            for(JsonNode item:n) {
+                String t=item.asText("").strip();
+                if(!t.isBlank())out.add(t);
+            }
+            return List.copyOf(out);
+        } catch(Exception ignored) { return List.of(); }
+    }
+
+    CardJob nextCardJob(List<String> activeFolders)throws Exception {
+        String allowed="lc.skill NOT LIKE 'folder-%'";
+        if(!activeFolders.isEmpty())allowed+=" OR lc.skill IN ("+String.join(",",Collections.nCopies(activeFolders.size(),"?"))+")";
+        long doc; int rev; String skill,path;
+        try(var c=open();var p=sql(c,"""
+            SELECT lc.document,lc.revision,lc.skill,lc.path
+            FROM live_catalog lc
+            WHERE ("""+allowed+"""
+            ) AND NOT EXISTS(SELECT 1 FROM document_cards dc WHERE dc.document=lc.document AND dc.revision=lc.revision)
+              AND NOT EXISTS(SELECT 1 FROM document_card_retry r WHERE r.document=lc.document AND r.revision=lc.revision
+                AND (r.attempts>=? OR r.retry_at>CAST(strftime('%s','now') AS INTEGER)*1000))
+            ORDER BY CASE WHEN lc.skill NOT LIKE 'folder-%' THEN 0 ELSE 1 END, lc.revision DESC LIMIT 1
+            """,concatArgs(activeFolders,MAX_ANALYSIS_RETRIES));var rows=p.executeQuery()){
+            if(!rows.next())return null;
+            doc=rows.getLong(1); rev=rows.getInt(2); skill=rows.getString(3); path=rows.getString(4);
+        }
+        List<String> bodies=new ArrayList<>();
+        try(var c=open();var p=sql(c,"SELECT c.body FROM version_chunks vc JOIN chunks c ON c.id=vc.chunk WHERE vc.revision=? AND vc.original=0 ORDER BY vc.pos",rev);var r=p.executeQuery()){
+            while(r.next())bodies.add(r.getString(1));
+        }
+        return new CardJob(doc,rev,skill,path,buildSample(bodies));
+    }
+
+    private static Object[] concatArgs(List<String> folders,Object extra) {
+        Object[] args=new Object[folders.size()+1];
+        for(int i=0;i<folders.size();i++)args[i]=folders.get(i);
+        args[folders.size()]=extra;
+        return args;
+    }
+
+    int saveDocumentCard(CardJob job,LocalModel.CardDraft draft,float[] vector)throws Exception {
+        long waiting=PerfLog.now();
+        synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.saveCard.lock",waiting)){
+            int nextVer=1;
+            try(var p=sql(writer,"SELECT card_version FROM document_cards WHERE document=?",job.document);var r=p.executeQuery()){
+                if(r.next())nextVer=r.getInt(1)+1;
+            }
+            String termsJson=Main.JSON.writeValueAsString(draft.terms());
+            long now=System.currentTimeMillis();
+            byte[] vecBytes=vector==null?null:encode(vector);
+            update(writer,"""
+                INSERT INTO document_cards(document,revision,card_version,doc_type,topic,summary,terms,context_header,vector,superseded_by_document,superseded_by_path,superseded_reason,updated)
+                VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?)
+                ON CONFLICT(document) DO UPDATE SET
+                  revision=excluded.revision, card_version=excluded.card_version, doc_type=excluded.doc_type,
+                  topic=excluded.topic, summary=excluded.summary, terms=excluded.terms,
+                  context_header=excluded.context_header, vector=excluded.vector,
+                  superseded_by_document=NULL, superseded_by_path=NULL, superseded_reason=NULL, updated=excluded.updated
+                """,job.document,job.revision,nextVer,draft.docType(),draft.topic(),draft.summary(),termsJson,draft.contextHeader(),vecBytes,now);
+            update(writer,"DELETE FROM document_card_retry WHERE document=?",job.document);
+            return nextVer;
+        }}
+    }
+
+    void deferDocumentCard(CardJob job)throws SQLException {
+        long waiting=PerfLog.now();
+        synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.deferCard.lock",waiting)){
+            int prevRev=-1; long prevAttempts=0;
+            try(var p=sql(writer,"SELECT revision,attempts FROM document_card_retry WHERE document=?",job.document);var r=p.executeQuery()){
+                if(r.next()){prevRev=r.getInt(1);prevAttempts=r.getLong(2);}
+            }
+            long nextAttempts=(prevRev==job.revision?prevAttempts+1:1);
+            long delay=Math.min(86_400_000L,60_000L*(1L<<Math.min(Math.max(0,nextAttempts-1),10)));
+            update(writer,"INSERT OR REPLACE INTO document_card_retry(document,revision,attempts,retry_at) VALUES(?,?,?,?)",
+                job.document,job.revision,nextAttempts,System.currentTimeMillis()+delay);
+        }}
+    }
+
+    DocumentCard documentCard(long document)throws SQLException {
+        try(var c=open();var p=sql(c,"""
+            SELECT document,revision,card_version,doc_type,topic,summary,terms,context_header,vector,superseded_by_document,superseded_by_path,superseded_reason,updated
+            FROM document_cards WHERE document=?
+            """,document);var r=p.executeQuery()){
+            if(!r.next())return null;
+            byte[] vb=r.getBytes(9);
+            Number supDoc=(Number)r.getObject(10);
+            return new DocumentCard(r.getLong(1),r.getInt(2),r.getInt(3),r.getString(4),r.getString(5),
+                r.getString(6),parseTermsJson(r.getString(7)),r.getString(8),vb==null?null:decode(vb),
+                supDoc==null?null:supDoc.longValue(),r.getString(11),r.getString(12),r.getLong(13));
+        }
+    }
+
+    List<SimilarCard> findSupersedeCandidates(long document,int revision,String skill,float[] vector,int limit)throws SQLException {
+        if(vector==null||limit<=0)return List.of();
+        List<SimilarCard> found=new ArrayList<>();
+        try(var c=open();var p=sql(c,"""
+            SELECT dc.document,dc.revision,lc.path,dc.doc_type,dc.topic,dc.summary,dc.vector
+            FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document
+            WHERE lc.skill=? AND dc.document<>? AND dc.revision<? AND dc.superseded_by_document IS NULL AND dc.vector IS NOT NULL
+            ORDER BY dc.revision DESC LIMIT 500
+            """,skill,document,revision);var r=p.executeQuery()){
+            while(r.next()) {
+                float[] other=decode(r.getBytes(7));
+                double dot=0;
+                for(int i=0;i<vector.length&&i<other.length;i++)dot+=(double)vector[i]*other[i];
+                if(dot>=0.84)found.add(new SimilarCard(r.getLong(1),r.getInt(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6),dot));
+            }
+        }
+        found.sort(Comparator.comparingDouble(SimilarCard::similarity).reversed());
+        return found.size()>limit?found.subList(0,limit):found;
+    }
+
+    boolean markSuperseded(long olderDoc,long newerDoc,String newerPath,String reason)throws SQLException {
+        if(olderDoc==newerDoc)return false;
+        long waiting=PerfLog.now();
+        synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.supersede.lock",waiting)){
+            try(var p=sql(writer,"""
+                UPDATE document_cards SET superseded_by_document=?,superseded_by_path=?,superseded_reason=?,
+                  card_version=card_version+1,updated=?
+                WHERE document=? AND superseded_by_document IS NULL
+                """,newerDoc,newerPath,reason,System.currentTimeMillis(),olderDoc)){
+                return p.executeUpdate()>0;
+            }
+        }}
+    }
+
+    Map<String,Object> cardStats()throws SQLException {
+        try(var c=open();var s=c.createStatement();var r=s.executeQuery("""
+            SELECT
+              (SELECT count(*) FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.revision=lc.revision),
+              (SELECT count(*) FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.superseded_by_document IS NOT NULL),
+              (SELECT count(*) FROM live_catalog lc WHERE NOT EXISTS(SELECT 1 FROM document_cards dc WHERE dc.document=lc.document AND dc.revision=lc.revision)
+                AND NOT EXISTS(SELECT 1 FROM document_card_retry r WHERE r.document=lc.document AND r.revision=lc.revision AND r.attempts>=3))
+            """)){
+            if(!r.next())return Map.of();
+            return Map.of("carded_documents",r.getLong(1),"superseded_documents",r.getLong(2),"pending_documents",r.getLong(3));
+        }
+    }
+
+    Map<String,Object> knowledgeMap(String skill,String prefix,String docType,int maxGroups,int docsPerGroup)throws SQLException {
+        String base=prefix==null?"":prefix.strip().replace('\\','/');
+        while(base.startsWith("/"))base=base.substring(1);
+        while(base.endsWith("/"))base=base.substring(0,base.length()-1);
+        record Row(String path,int revision,String type,String topic,String summary,List<String> terms,boolean carded,boolean superseded) {}
+        List<Row> rows=new ArrayList<>();
+        StringBuilder q=new StringBuilder("""
+            SELECT lc.path,lc.revision,dc.doc_type,dc.topic,dc.summary,dc.terms,dc.superseded_by_document
+            FROM live_catalog lc LEFT JOIN document_cards dc ON dc.document=lc.document
+            WHERE lc.skill=?
+            """);
+        List<Object> args=new ArrayList<>(); args.add(skill);
+        if(!base.isEmpty()) { q.append(" AND (lc.path=? OR lc.path LIKE ?)"); args.add(base); args.add(base+"/%"); }
+        q.append(" ORDER BY lc.revision DESC");
+        try(var c=open();var p=sql(c,q.toString(),args.toArray());var r=p.executeQuery()){
+            while(r.next()) {
+                String path=r.getString(1);
+                if(!base.isEmpty()&&!path.equals(base)&&!path.startsWith(base+"/"))continue;
+                String rawType=r.getString(3);
+                String type=(rawType!=null&&!rawType.isBlank())?rawType:inferHeuristicType(path);
+                if(docType!=null&&!docType.equals(type))continue;
+                rows.add(new Row(path,r.getInt(2),type,
+                    Objects.toString(r.getString(4),""),
+                    Objects.toString(r.getString(5),""),
+                    parseTermsJson(r.getString(6)),
+                    rawType!=null,r.getObject(7)!=null));
+            }
+        }
+        Map<String,Integer> byType=new TreeMap<>();
+        int carded=0,superseded=0;
+        final class GroupAcc {
+            int total,active;
+            final Map<String,Integer> types=new HashMap<>(),terms=new HashMap<>();
+            final List<Row> docs=new ArrayList<>();
+        }
+        Map<String,GroupAcc> groups=new LinkedHashMap<>();
+        for(Row row:rows) {
+            byType.merge(row.type,1,Integer::sum);
+            if(row.carded)carded++;
+            if(row.superseded)superseded++;
+            String rel=base.isEmpty()?row.path:(row.path.equals(base)?"":row.path.substring(base.length()+1));
+            int slash=rel.indexOf('/');
+            String gname=slash<0?(base.isEmpty()?".":base):(base.isEmpty()?rel.substring(0,slash):base+"/"+rel.substring(0,slash));
+            GroupAcc acc=groups.computeIfAbsent(gname,k->new GroupAcc());
+            acc.total++;
+            if(!row.superseded)acc.active++;
+            acc.types.merge(row.type,1,Integer::sum);
+            for(String t:row.terms)acc.terms.merge(t,1,Integer::sum);
+            acc.docs.add(row);
+        }
+        List<Map<String,Object>> groupOut=groups.entrySet().stream()
+            .sorted(Comparator.<Map.Entry<String,GroupAcc>>comparingInt(e->e.getValue().active)
+                .thenComparingInt(e->e.getValue().total).reversed().thenComparing(Map.Entry::getKey))
+            .limit(maxGroups).map(e->{
+                GroupAcc a=e.getValue();
+                String dominant=a.types.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse("other");
+                List<String> topTerms=a.terms.entrySet().stream()
+                    .sorted(Map.Entry.<String,Integer>comparingByValue().reversed().thenComparing(Map.Entry::getKey))
+                    .limit(8).map(Map.Entry::getKey).toList();
+                List<Map<String,Object>> highlights=a.docs.stream()
+                    .filter(d->!d.superseded)
+                    .sorted(Comparator.comparing((Row d)->!d.carded).thenComparing(Comparator.comparingInt((Row d)->d.revision).reversed()))
+                    .limit(docsPerGroup).map(d->{
+                        Map<String,Object> m=new LinkedHashMap<>();
+                        m.put("path",d.path); m.put("doc_type",d.type);
+                        if(!d.topic.isBlank())m.put("topic",d.topic);
+                        if(!d.summary.isBlank())m.put("summary",d.summary);
+                        return m;
+                    }).toList();
+                Map<String,Object> g=new LinkedHashMap<>();
+                g.put("group",e.getKey()); g.put("documents",a.total); g.put("active_documents",a.active);
+                g.put("dominant_type",dominant); g.put("top_terms",topTerms); g.put("highlights",highlights);
+                return g;
+            }).toList();
+        Map<String,Object> out=new LinkedHashMap<>();
+        out.put("skill",skill);
+        if(!base.isEmpty())out.put("prefix",base);
+        out.put("total_documents",rows.size()); out.put("carded_documents",carded); out.put("superseded_documents",superseded);
+        out.put("by_doc_type",byType); out.put("groups",groupOut);
+        return out;
+    }
     void deferAnalysis(AnalysisJob job)throws SQLException{long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.deferAnalysis.lock",waiting)){
         long attempts=0;
         try(var p=sql(writer,"SELECT attempts FROM analysis_retry WHERE revision=? AND chunk=?",job.revision,job.chunk);var r=p.executeQuery()){if(r.next())attempts=r.getLong(1);}

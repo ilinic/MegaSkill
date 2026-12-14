@@ -90,6 +90,30 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 20
+        },
+        "doc_type": {
+          "type": "string",
+          "enum": [
+            "spec",
+            "note",
+            "paper",
+            "book",
+            "code",
+            "log",
+            "archive",
+            "other"
+          ],
+          "description": "Optional document type filter."
+        },
+        "include_superseded": {
+          "type": "boolean",
+          "description": "Include superseded documents (default true; superseded hits are attenuated and annotated)."
+        },
+        "path_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional relative directory/path prefix filter."
         }
       },
       "required": [
@@ -582,6 +606,53 @@
         "status",
         "note",
         "expected_version"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_knowledge_map",
+    "description": "Compact hierarchical overview of a large skill or connected folder: document-type breakdown, directory groups, top bilingual terms and active non-superseded highlights.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional relative directory prefix to zoom into."
+        },
+        "doc_type": {
+          "type": "string",
+          "enum": [
+            "spec",
+            "note",
+            "paper",
+            "book",
+            "code",
+            "log",
+            "archive",
+            "other"
+          ]
+        },
+        "max_groups": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "docs_per_group": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "skill"
       ],
       "additionalProperties": false
     }

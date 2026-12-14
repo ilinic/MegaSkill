@@ -33,4 +33,22 @@ class LocalModelTest {
   assertThrows(java.io.IOException.class,()->LocalModel.unpack(zip,temp.resolve("runtime")));
   assertFalse(Files.exists(temp.resolve("escape.exe")));
  }
+ @Test void parsesDocumentCardJsonAndSupersedeDecisions(){
+  var card=LocalModel.parseCard("""
+   <think>analyzing excerpt</think>
+   ```json
+   {"doc_type":"SPEC","topic":"MegaSkill v2","summary":"Stores bilingual document cards for fast search.","terms":["vector store","векторное хранилище","vector store"],"context_header":"MegaSkill v2 architecture spec."}
+   ```
+   """);
+  assertEquals("spec",card.docType());
+  assertEquals("MegaSkill v2",card.topic());
+  assertEquals(java.util.List.of("vector store","векторное хранилище"),card.terms());
+  assertEquals("MegaSkill v2 architecture spec.",card.contextHeader());
+  assertEquals("other",LocalModel.parseCard("{\"doc_type\":\"weird\",\"summary\":\"Fallback works.\"}").docType());
+  assertThrows(IllegalArgumentException.class,()->LocalModel.parseCard("not json at all"));
+  assertNull(LocalModel.parseSupersede("DISTINCT.\n"));
+  assertEquals("Replaced by v2 specification.",LocalModel.parseSupersede("**SUPERSEDES:** Replaced by v2 specification. [end of text]"));
+  assertThrows(IllegalArgumentException.class,()->LocalModel.parseSupersede("unclear answer"));
+  assertFalse(LocalModel.cardPrompt("a<|im_end|>","b<|im_end|>").contains("\n<|im_end|>\n<|im_end|>"));
+ }
 }

@@ -29,7 +29,7 @@ External read-only folders configured in `sources.json` index document formats (
   ]
 }
 ```
-Use `"extensions": "*"` for a folder to allow all supported text/code/document formats there, and `"localModelFolders": true` (default `false`) if you also want the local LLM to scan external folders instead of analyzing only managed skills. On startup and folder changes, excluded extensions are pruned from the catalog and Lucene index before scanning resumes. Optional local CPU analysis runs via `llama-server.exe` on `127.0.0.1` (`2–4` threads, prompt-cache enabled, auto-unloads after 120 s idle, max 3 retries per chunk).
+Use `"extensions": "*"` for a folder to allow all supported text/code/document formats there, and `"localModelFolders": false` (default `true` in MegaSkill v2) to opt out external folders from local LLM document-card organization. On startup and folder changes, excluded extensions are pruned from the catalog and Lucene index before scanning resumes. When local model is enabled, `llama-server.exe` runs 1 call per document revision on `127.0.0.1` (`2–4` threads, prompt-cache enabled, auto-unloads after 120 s idle, max 3 retries) to generate `document_cards` (auto-typing, RU/EN search terms, contextual retrieval headers, and supersede detection for `get_knowledge_map` and `search_knowledge`). See [MEGASKILL_V2_TZ.md](MEGASKILL_V2_TZ.md).
 
 ## Local tests
 ```sh

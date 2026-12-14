@@ -82,7 +82,7 @@ final class Knowledge implements AutoCloseable {
   Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v2"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
-  analysis=new AnalysisWorker(history,folders,home);
+  analysis=new AnalysisWorker(history,folders,home,embeddings,this::refreshDocumentCard);
   TemporalIndex historical=null;
   try{historical=new TemporalIndex(home,this.root,history,embeddings,queryAnalyzer,
       ()->indexQueue.hasUrgent()||embeddings.waitingForeground()>0||embeddings.underResourcePressure(),
@@ -528,6 +528,21 @@ final class Knowledge implements AutoCloseable {
    TopDocs hits=s.search(q,1);return hits.scoreDocs.length==0?null:s.storedFields().document(hits.scoreDocs[0].doc).get("version");
   }finally{manager.release(s);}
  }
+ private int indexedCardVersion(String id)throws IOException{
+  IndexSearcher s=manager.acquire();try{
+   Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("source",id)),BooleanClause.Occur.FILTER).add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.FILTER).build();
+   TopDocs hits=s.search(q,1);if(hits.scoreDocs.length==0)return 0;
+   var f=s.storedFields().document(hits.scoreDocs[0].doc).getField("card_ver");
+   return f==null?0:f.numericValue().intValue();
+  }finally{manager.release(s);}
+ }
+ private void refreshDocumentCard(String skill,String path){
+  if(closing||skill==null||path==null)return;
+  try{
+   Path p=doc(skill,path);
+   if(visible(p))enqueueImmediate(p,IndexQueue.Priority.ARCHIVE_LARGE,false);
+  }catch(Exception ignored){}
+ }
  private Document stat(String id)throws IOException{
   IndexSearcher s=manager.acquire();try{TopDocs hits=s.search(new TermQuery(new Term("stat",id)),1);return hits.scoreDocs.length==0?null:s.storedFields().document(hits.scoreDocs[0].doc);}finally{manager.release(s);}
  }
@@ -551,7 +566,9 @@ final class Knowledge implements AutoCloseable {
     if(history.adoptExternal(skill,path,p,active))head=history.head(skill,path);
    }
   }
-  if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id))){
+  History.DocumentCard card=head==null?null:history.documentCard(head.document());
+  int cardVer=card==null?0:card.cardVersion();
+  if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id)) && indexedCardVersion(id)==cardVer){
    if(statCurrent)return ProcessResult.UNCHANGED;
    long wait=PerfLog.now();
    synchronized(mutations){try(var lock=PerfLog.lockSpan("mutation.lock",wait)){
@@ -568,13 +585,17 @@ final class Knowledge implements AutoCloseable {
     if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return ProcessResult.UNCHANGED;}
     head=capture(skill,p,hash,text,"scan","filesystem",null);
    }}
+   card=history.documentCard(head.document());
+   cardVer=card==null?0:card.cardVersion();
   }
+  String docType=card!=null?card.docType():History.inferHeuristicType(path);
   List<Document> block=new ArrayList<>();
   activeDocumentId=head.document();
   try{
   try(var chunks=PerfLog.span("index.chunks")){
   Document source=base(id,skill,hash,"source");
   source.add(new StoredField("revision",head.id()));
+  source.add(new StoredField("card_ver",cardVer));
   block.add(source);
   try(var db=history.open();var cache=history.open();
       var parts=History.sql(db,"SELECT vc.pos,vc.chunk,ch.body,e.vector FROM version_chunks vc JOIN chunks ch ON vc.chunk=ch.id LEFT JOIN embeddings e ON e.chunk=vc.chunk AND e.model=? WHERE vc.revision=? AND vc.original=0 ORDER BY vc.pos",History.MODEL,head.id());
@@ -588,13 +609,22 @@ final class Knowledge implements AutoCloseable {
     window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
     if(window.size()==AdaptiveBatch.MAX_ITEMS){
      if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-     appendChunks(cache,block,window,offsets,id,skill,hash,head);window.clear();offsets.clear();
+     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType);window.clear();offsets.clear();
     }
    }
    if(!window.isEmpty()){
     if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-    appendChunks(cache,block,window,offsets,id,skill,hash,head);
+    appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType);
    }
+  }
+  if(card!=null && card.vector()!=null){
+   Document cardDoc=base(id,skill,hash,"card");
+   cardDoc.add(new StringField("doc_type",docType,Field.Store.YES));
+   cardDoc.add(new StringField("superseded",card.supersededByDocument()!=null?"1":"0",Field.Store.YES));
+   String ctxText=card.contextText();
+   if(!ctxText.isBlank())cardDoc.add(new TextField("text",ctxText,Field.Store.NO));
+   cardDoc.add(new KnnFloatVectorField("vector",card.vector(),VectorSimilarityFunction.DOT_PRODUCT));
+   block.add(cardDoc);
   }
   chunks.count(block.size()-1);}
   // No forced fsync per file: urgent items trigger NRT refresh immediately, commits happen in batches or when idle.
@@ -603,11 +633,18 @@ final class Knowledge implements AutoCloseable {
   }finally{activeDocumentId=-1L;}
  }
  private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
-                           String id,String skill,String hash,History.Head head)throws Exception{
+                           String id,String skill,String hash,History.Head head,History.DocumentCard card,String docType)throws Exception{
   var vectors=History.cachedBatch(cache,window,embeddings,()->closing);
+  String ctxText=card==null?"":card.contextText();
+  String supFlag=card!=null&&card.supersededByDocument()!=null?"1":"0";
   for(int i=0;i<window.size();i++){
    Document d=base(id,skill,hash,"chunk");
    d.add(new TextField("text",window.get(i).text(),Field.Store.YES));
+   d.add(new StringField("doc_type",docType,Field.Store.YES));
+   d.add(new StringField("superseded",supFlag,Field.Store.YES));
+   if(card!=null && !card.topic().isBlank())d.add(new StoredField("topic",card.topic()));
+   if(card!=null && card.supersededByPath()!=null)d.add(new StoredField("superseded_by",card.supersededByPath()));
+   if(!ctxText.isBlank())d.add(new TextField("context",ctxText,Field.Store.NO));
    d.add(new StoredField("offset",offsets.get(i)));
    d.add(new StoredField("revision",head.id()));
    d.add(new StoredField("observed_at",History.instant(head.time())));
@@ -718,7 +755,7 @@ final class Knowledge implements AutoCloseable {
   Main.validate(name,a);
   if(remote&&a.path("skill").asText().startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
   switch(name){
-   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("index_queue",indexQueue.size()),Map.entry("diagnostics",PerfLog.status()));
+   case "get_status":return Map.ofEntries(Map.entry("indexing",scanning),Map.entry("last_scan_ms",lastScan),Map.entry("last_full_scan_ms",lastFullScan),Map.entry("last_reconcile_ms",lastReconcile),Map.entry("historical_index",temporal==null?"Exact fallback":temporal.status()),Map.entry("indexed_files",indexedFiles()),Map.entry("embedding_model","multilingual-e5-small"),Map.entry("remote_write_enabled",writable),Map.entry("watching",watching()),Map.entry("local_analysis",remote?"Local only":analysis.status()),Map.entry("document_cards",history.cardStats()),Map.entry("adaptive_batch",embeddings.adaptiveStatus()),Map.entry("index_queue",indexQueue.size()),Map.entry("diagnostics",PerfLog.status()));
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
@@ -748,7 +785,8 @@ final class Knowledge implements AutoCloseable {
     result.put("indexing",scanning);yield result;
    }
    case "read_document"->read(s,doc(s,arg(a,"path")),num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",16000,1,24000));
-   case "search_knowledge"->search(s,arg(a,"query"),num(a,"top_k",10,1,20));
+   case "search_knowledge"->search(s,arg(a,"query"),num(a,"top_k",10,1,20),a.path("doc_type").asText(null),a.path("include_superseded").asBoolean(true),a.path("path_prefix").asText(null));
+   case "get_knowledge_map"->history.knowledgeMap(s,a.path("prefix").asText(null),a.path("doc_type").asText(null),num(a,"max_groups",15,1,50),num(a,"docs_per_group",3,1,10));
    case "get_history"->history.list(s,arg(a,"path"),a);
    case "get_version"->history.get(s,arg(a,"path"),a);
    case "compare_versions"->history.compare(s,arg(a,"path"),a);
@@ -802,22 +840,83 @@ final class Knowledge implements AutoCloseable {
   return vector;
  }
  private Object search(String skill,String text,int k)throws Exception{
+  return search(skill,text,k,null,true,null);
+ }
+ private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix){
+  BooleanQuery.Builder b=new BooleanQuery.Builder()
+      .add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER)
+      .add(new TermQuery(new Term("kind",kind)),BooleanClause.Occur.FILTER);
+  if(docType!=null&&!docType.isBlank())b.add(new TermQuery(new Term("doc_type",docType)),BooleanClause.Occur.FILTER);
+  if(!includeSuperseded)b.add(new TermQuery(new Term("superseded","0")),BooleanClause.Occur.FILTER);
+  if(pathPrefix!=null&&!pathPrefix.isBlank()){
+   String norm=pathPrefix.strip().replace('\\','/');
+   while(norm.startsWith("/"))norm=norm.substring(1);
+   if(!norm.isEmpty())b.add(new PrefixQuery(new Term("source",skill+"/"+norm)),BooleanClause.Occur.FILTER);
+  }
+  return b.build();
+ }
+ private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix)throws Exception{
   float[] vector=queryVector(text);
-  Query filter=new BooleanQuery.Builder().add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER).add(new TermQuery(new Term("kind","chunk")),BooleanClause.Occur.FILTER).build();
+  Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix);
+  Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix);
   IndexSearcher s=manager.acquire();
   try{
    int n=Math.min(80,k*4);
-   TopDocs dense;try(var span=PerfLog.span("search.vector")){dense=s.search(new KnnFloatVectorQuery("vector",vector,n,filter),n);span.count(dense.scoreDocs.length);}
+   TopDocs dense;try(var span=PerfLog.span("search.vector")){dense=s.search(new KnnFloatVectorQuery("vector",vector,n,chunkFilter),n);span.count(dense.scoreDocs.length);}
    Query terms=new QueryParser("text",queryAnalyzer).parse(QueryParser.escape(text));
+   Query ctxTerms=new QueryParser("context",queryAnalyzer).parse(QueryParser.escape(text));
    boolean hasTerms=terms!=null&&!(terms instanceof BooleanQuery b&&b.clauses().isEmpty());
-   TopDocs sparse;try(var span=PerfLog.span("search.bm25")){sparse=hasTerms?s.search(new BooleanQuery.Builder().add(filter,BooleanClause.Occur.FILTER).add(terms,BooleanClause.Occur.MUST).build(),n):new TopDocs(new TotalHits(0,TotalHits.Relation.EQUAL_TO),new ScoreDoc[0]);span.count(sparse.scoreDocs.length);}
+   TopDocs sparse;try(var span=PerfLog.span("search.bm25")){
+    if(hasTerms){
+     BooleanQuery.Builder textOrCtx=new BooleanQuery.Builder().add(terms,BooleanClause.Occur.SHOULD);
+     if(ctxTerms!=null&&!(ctxTerms instanceof BooleanQuery cb&&cb.clauses().isEmpty())){
+      textOrCtx.add(new BoostQuery(ctxTerms,0.8f),BooleanClause.Occur.SHOULD);
+     }
+     sparse=s.search(new BooleanQuery.Builder().add(chunkFilter,BooleanClause.Occur.FILTER).add(textOrCtx.build(),BooleanClause.Occur.MUST).build(),n);
+    }else sparse=new TopDocs(new TotalHits(0,TotalHits.Relation.EQUAL_TO),new ScoreDoc[0]);
+    span.count(sparse.scoreDocs.length);
+   }
+   Map<String,Double> cardBoost=new HashMap<>();
+   try(var span=PerfLog.span("search.card")){
+    TopDocs cardHits=s.search(new KnnFloatVectorQuery("vector",vector,Math.min(30,k*3),cardFilter),Math.min(30,k*3));
+    for(int ci=0;ci<cardHits.scoreDocs.length;ci++){
+     String src=s.storedFields().document(cardHits.scoreDocs[ci].doc).get("source");
+     if(src!=null)cardBoost.merge(src,0.25/(1.0+ci*0.15),Math::max);
+    }
+    span.count(cardHits.scoreDocs.length);
+   }
    try(var span=PerfLog.span("search.fusion")){
    Map<Integer,Double> rank=new HashMap<>();Map<Integer,List<String>> matched=new HashMap<>();
    int j=0;for(TopDocs hits:List.of(dense,sparse)){String how=j++==0?"semantic":"keyword";int i=0;for(ScoreDoc d:hits.scoreDocs){rank.merge(d.doc,1.0/(60+ ++i),Double::sum);matched.computeIfAbsent(d.doc,x->new ArrayList<>()).add(how);}}
+   Map<Integer,Document> loadedDocs=new HashMap<>();
+   for(var entry:rank.entrySet()){
+    Document d=s.storedFields().document(entry.getKey());
+    loadedDocs.put(entry.getKey(),d);
+    double mult=1.0+cardBoost.getOrDefault(d.get("source"),0.0);
+    String dtype=d.get("doc_type");
+    if(docType==null&&dtype!=null){
+     if(Set.of("spec","note","paper").contains(dtype))mult*=1.05;
+     else if(Set.of("book","log","archive").contains(dtype))mult*=0.92;
+    }
+    if("1".equals(d.get("superseded")))mult*=0.65;
+    entry.setValue(entry.getValue()*mult);
+   }
    List<Map<String,Object>> results=new ArrayList<>();
    for(var hit:rank.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).limit(k).toList()){
-    Document d=s.storedFields().document(hit.getKey());
-    results.add(Map.of("path",inSkill(d.get("source"),skill),"version",d.get("version"),"revision",d.getField("revision").numericValue(),"observed_at",d.get("observed_at"),"offset",d.getField("offset").numericValue(),"text",d.get("text"),"rrf_score",hit.getValue(),"matched_by",matched.get(hit.getKey())));
+    Document d=loadedDocs.get(hit.getKey());
+    Map<String,Object> item=new LinkedHashMap<>();
+    item.put("path",inSkill(d.get("source"),skill));
+    item.put("version",d.get("version"));
+    item.put("revision",d.getField("revision").numericValue());
+    item.put("observed_at",d.get("observed_at"));
+    item.put("offset",d.getField("offset").numericValue());
+    item.put("text",d.get("text"));
+    item.put("rrf_score",hit.getValue());
+    item.put("matched_by",matched.get(hit.getKey()));
+    if(d.get("doc_type")!=null)item.put("doc_type",d.get("doc_type"));
+    if(d.get("topic")!=null)item.put("topic",d.get("topic"));
+    if(d.get("superseded_by")!=null)item.put("superseded_by",d.get("superseded_by"));
+    results.add(item);
    }
    span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning);
    }

@@ -209,7 +209,7 @@ final class DesktopTray implements AutoCloseable {
   c.gridy=row++;p.add(new JSeparator(),c);
   c.gridy=row++;p.add(new JLabel("Folders to index (one absolute path per line; local read-only access)"),c);
   sourcePaths=new JTextArea(5,42);sourcePaths.setLineWrap(false);c.gridy=row++;p.add(new JScrollPane(sourcePaths),c);
-  localModel=new JCheckBox("Use local language model");c.gridy=row++;p.add(localModel,c);
+  localModel=new JCheckBox("Organize documents with local model (v2 cards)");c.gridy=row++;p.add(localModel,c);
   saveSources=new JButton("Save");saveSources.addActionListener(e->saveSources());c.gridy=row++;p.add(saveSources,c);
   loadSources();
   if(offline){credential.setEnabled(false);connect.setEnabled(false);}

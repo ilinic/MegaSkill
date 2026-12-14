@@ -13,8 +13,11 @@ describe("shared MCP contract",()=>{
  });
  it("accepts search and rejects additional fields and oversized limits",()=>{
   expect(validate("search_knowledge",{skill:"robotics",query:"water hydraulics"})).toBe(true);
+  expect(validate("search_knowledge",{skill:"robotics",query:"water",doc_type:"spec",include_superseded:false,path_prefix:"notes/"})).toBe(true);
   expect(validate("search_knowledge",{skill:"robotics",query:"x",top_k:21})).toBe(false);
   expect(validate("search_knowledge",{skill:"robotics",query:"x",user_id:"other"})).toBe(false);
+  expect(validate("get_knowledge_map",{skill:"robotics",prefix:"notes",doc_type:"note",max_groups:10,docs_per_group:2})).toBe(true);
+  expect(validate("get_knowledge_map",{skill:"robotics",max_groups:51})).toBe(false);
  });
  it("requires a revision and current version for restores, and scopes history reads",()=>{
   const file={skill:"demo",path:"notes.md",revision:1};
