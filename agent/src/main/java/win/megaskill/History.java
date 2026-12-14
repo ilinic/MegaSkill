@@ -554,6 +554,10 @@ final class History implements AutoCloseable {
     int saveDocumentCard(CardJob job,LocalModel.CardDraft draft,float[] vector)throws Exception {
         long waiting=PerfLog.now();
         synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.saveCard.lock",waiting)){
+            // The same monitor serializes revision recording and background card writes.
+            try(var p=sql(writer,"SELECT revision FROM live_catalog WHERE document=?",job.document);var r=p.executeQuery()){
+                if(!r.next()||r.getInt(1)!=job.revision)return 0;
+            }
             int nextVer=1;
             try(var p=sql(writer,"SELECT card_version FROM document_cards WHERE document=?",job.document);var r=p.executeQuery()){
                 if(r.next())nextVer=r.getInt(1)+1;
@@ -587,6 +591,11 @@ final class History implements AutoCloseable {
             update(writer,"INSERT OR REPLACE INTO document_card_retry(document,revision,attempts,retry_at) VALUES(?,?,?,?)",
                 job.document,job.revision,nextAttempts,System.currentTimeMillis()+delay);
         }}
+    }
+
+    DocumentCard documentCard(long document,int revision)throws SQLException {
+        DocumentCard card=documentCard(document);
+        return card!=null&&card.revision()==revision?card:null;
     }
 
     DocumentCard documentCard(long document)throws SQLException {
@@ -696,7 +705,7 @@ final class History implements AutoCloseable {
         List<SimilarCard> found=new ArrayList<>();
         try(var c=open();var p=sql(c,"""
             SELECT dc.document,dc.revision,lc.path,dc.doc_type,dc.topic,dc.summary,dc.vector
-            FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document
+            FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.revision=lc.revision
             WHERE lc.skill=? AND dc.document<>? AND dc.revision<? AND dc.doc_type=?
               AND dc.superseded_by_document IS NULL AND dc.vector IS NOT NULL
             ORDER BY dc.revision DESC LIMIT 500
@@ -734,7 +743,7 @@ final class History implements AutoCloseable {
         try(var c=open();var s=c.createStatement();var r=s.executeQuery("""
             SELECT
               (SELECT count(*) FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.revision=lc.revision),
-              (SELECT count(*) FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.superseded_by_document IS NOT NULL),
+              (SELECT count(*) FROM live_catalog lc JOIN document_cards dc ON dc.document=lc.document AND dc.revision=lc.revision AND dc.superseded_by_document IS NOT NULL),
               (SELECT count(*) FROM live_catalog lc WHERE NOT EXISTS(SELECT 1 FROM document_cards dc WHERE dc.document=lc.document AND dc.revision=lc.revision)
                 AND NOT EXISTS(SELECT 1 FROM document_card_retry r WHERE r.document=lc.document AND r.revision=lc.revision AND r.attempts>=3))
             """)){
@@ -751,7 +760,7 @@ final class History implements AutoCloseable {
         List<Row> rows=new ArrayList<>();
         StringBuilder q=new StringBuilder("""
             SELECT lc.path,lc.revision,dc.doc_type,dc.topic,dc.summary,dc.terms,dc.superseded_by_document
-            FROM live_catalog lc LEFT JOIN document_cards dc ON dc.document=lc.document
+            FROM live_catalog lc LEFT JOIN document_cards dc ON dc.document=lc.document AND dc.revision=lc.revision
             WHERE lc.skill=?
             """);
         List<Object> args=new ArrayList<>(); args.add(skill);

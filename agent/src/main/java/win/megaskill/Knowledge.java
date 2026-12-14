@@ -493,7 +493,7 @@ final class Knowledge implements AutoCloseable {
   catch(Exception previewErr){return "[preview unavailable: "+previewErr.getClass().getSimpleName()+"]";}
  }
  private static Query parseOptionalQuery(String field,String text,org.apache.lucene.analysis.Analyzer analyzer){
-  try{return new QueryParser(field,analyzer).parse(QueryParser.escape(text));}
+  try{return new org.apache.lucene.util.QueryBuilder(analyzer).createBooleanQuery(field,text);}
   catch(Exception ignored){return null;}
  }
  private void error(String msg){error(msg,null);}
@@ -517,8 +517,8 @@ final class Knowledge implements AutoCloseable {
   if((source==null&&(!p.startsWith(root)||root.relativize(p).getNameCount()<2))||!accepted(p,source)||!visible(p))return ProcessResult.UNCHANGED;
   String id=relative(p),s=id.substring(0,id.indexOf('/'));
   try{Filesafe.skill(s);if(source==null&&(!Files.isRegularFile(skillRoot(s).resolve("SKILL.md"),LinkOption.NOFOLLOW_LINKS)))return ProcessResult.UNCHANGED;if(source!=null&&!s.equals(source.id()))return ProcessResult.UNCHANGED;}catch(Exception e){return ProcessResult.UNCHANGED;}
-  long size,mtime;Document st;
-  try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);}
+  long size,mtime;Document st;String published;
+  try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);published=indexedHash(id);}
   catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return ProcessResult.FAILED;}
   boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
   if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return ProcessResult.UNCHANGED;}
@@ -527,7 +527,7 @@ final class Knowledge implements AutoCloseable {
    return index(p,id,s,size,mtime,same&&st.get("error")==null,preemptCheck);
   }
   catch(CancellationException e){throw e;}
-  catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){putStat(id,s,size,mtime,why);}}}return ProcessResult.CHANGED;}
+  catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(Objects.equals(published,indexedHash(id))){writer.deleteDocuments(new Term("source",id));putStat(id,s,size,mtime,why);refreshIndex();}}}}return ProcessResult.CHANGED;}
  }
  private int indexedFiles(){try{IndexSearcher s=manager.acquire();try{return s.count(new TermQuery(new Term("kind","source")));}finally{manager.release(s);}}catch(IOException e){return -1;}}
  private String indexedHash(String id)throws IOException{
@@ -548,7 +548,7 @@ final class Knowledge implements AutoCloseable {
   if(closing||skill==null||path==null)return;
   try{
    Path p=doc(skill,path);
-   if(visible(p))enqueueImmediate(p,IndexQueue.Priority.ARCHIVE_LARGE,false);
+   if(visible(p))enqueueImmediate(p,IndexQueue.Priority.ARCHIVE_LARGE,true);
   }catch(Exception ignored){}
  }
  private Document stat(String id)throws IOException{
@@ -574,7 +574,7 @@ final class Knowledge implements AutoCloseable {
     if(history.adoptExternal(skill,path,p,active))head=history.head(skill,path);
    }
   }
-  History.DocumentCard card=head==null?null:history.documentCard(head.document());
+  History.DocumentCard card=head==null?null:history.documentCard(head.document(),head.id());
   int cardVer=card==null?1:card.cardVersion()+1;
   if(head!=null && hash.equals(head.version()) && hash.equals(indexedHash(id)) && indexedCardVersion(id)==cardVer){
    if(statCurrent)return ProcessResult.UNCHANGED;
@@ -593,7 +593,7 @@ final class Knowledge implements AutoCloseable {
     if(!visible(p)||!hash.equals(Filesafe.sha(p))){PerfLog.event("index.race",0,0,0,0,0,"changed_during_extract");return ProcessResult.UNCHANGED;}
     head=capture(skill,p,hash,text,"scan","filesystem",null);
    }}
-   card=history.documentCard(head.document());
+   card=history.documentCard(head.document(),head.id());
    cardVer=card==null?1:card.cardVersion()+1;
   }
   String docType=card!=null?card.docType():History.inferHeuristicType(path);
@@ -708,11 +708,17 @@ final class Knowledge implements AutoCloseable {
   try{
    var v=capture(skill,p,hash,text,action,author,restored);
    indexQueue.markActiveDir(p.getParent());
+   try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception indexErr){
+    requestScan(true);
+    return Map.of("error","INDEX_PENDING: file and history updated; index refresh failed","skill",skill,"path",relPath,"version",hash,"revision",v.id(),"status","INDEX_PENDING");
+   }
    return Map.of("skill",skill,"path",relPath,"version",hash,
                  "revision",v.id(),"observed_at",History.instant(v.time()),"index_pending",true);
   }catch(Exception histErr){
    try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception ignored){}
-   String diskVersion=Files.isRegularFile(p)?Filesafe.sha(p):hash;
+   String diskVersion;
+   try{diskVersion=Filesafe.sha(p);if(!hash.equals(diskVersion))throw new IOException("changed");}
+   catch(Exception verifyErr){return Map.of("error","OUTCOME_UNKNOWN: reread document and history before retrying","skill",skill,"path",relPath,"status","OUTCOME_UNKNOWN");}
    return Map.of("error","HISTORY_PENDING: file updated on disk but history recording failed; reread document and history before retrying","skill",skill,"path",relPath,"version",diskVersion,"status","HISTORY_PENDING");
   }
  }
@@ -750,7 +756,7 @@ final class Knowledge implements AutoCloseable {
  private void invalidate(Path p,IndexQueue.Priority priority)throws Exception{
   writer.deleteDocuments(new Term("source",relative(p)));
   refreshIndex();
-  enqueueImmediate(p,priority,false);
+  enqueueImmediate(p,priority,true);
  }
  private static String arg(JsonNode a,String k){JsonNode n=a.get(k);if(n==null||!n.isTextual())throw new IllegalArgumentException("Required string: "+k);return n.asText();}
  private static int num(JsonNode a,String k,int fallback,int lo,int hi){JsonNode n=a.get(k);if(n==null)return fallback;if(!n.isIntegralNumber()||!n.canConvertToInt()||n.asInt()<lo||n.asInt()>hi)throw new IllegalArgumentException("Invalid "+k);return n.asInt();}
@@ -761,7 +767,7 @@ final class Knowledge implements AutoCloseable {
   String id=relative(p);
   if(!hash.equals(indexedHash(id))){
    indexQueue.markActiveDir(p.getParent());
-   enqueueImmediate(p,IndexQueue.Priority.RECENT_READ,false);
+   enqueueImmediate(p,IndexQueue.Priority.RECENT_READ,true);
   }
   int from=Math.min(offset,text.length()),to=(int)Math.min((long)from+limit,text.length());
   if(to<text.length()&&to>from&&Character.isHighSurrogate(text.charAt(to-1)))to--;
@@ -778,7 +784,7 @@ final class Knowledge implements AutoCloseable {
    case "list_skills":{
     List<Map<String,String>> items=new ArrayList<>();try(var paths=Files.list(root)){for(Path p:paths.sorted().toList()){
      try{String s=Filesafe.skill(p.getFileName().toString());if(s.startsWith(FolderSettings.PREFIX))continue;Path f=doc(s,"SKILL.md");if(visible(f)){
-      String snippet;try(Reader r=Files.newBufferedReader(f)){char[] buf=new char[600];int n=r.read(buf);snippet=n<0?"":new String(buf,0,n);}
+      String snippet=readSkillPreview(f);
       items.add(Map.of("skill",s,"preview",snippet));}}catch(IllegalArgumentException ignored){}
     }}if(!remote)for(var source:folders.get().sources())items.add(Map.of("skill",source.id(),"preview","Read-only folder: "+source.path().getFileName()));return page(items,num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",50,1,100));
    }
@@ -835,12 +841,16 @@ final class Knowledge implements AutoCloseable {
       beforeChange(s,p,expected);
       Filesafe.version(p,expected);
       Files.delete(p);
-      try{
-       String path=inSkill(relative(p),s);
-       var v=history.delete(s,path,author);
-       yield Map.of("skill",s,"deleted",path,"version",v.version(),"revision",v.id(),
-                    "observed_at",History.instant(v.time()),"index_pending",true);
-      }finally{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}
+      String path=inSkill(relative(p),s);
+      History.Head v;
+      try{v=history.delete(s,path,author);}
+      catch(Exception histErr){
+       try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception indexErr){requestScan(true);}
+       yield Map.of("error","HISTORY_PENDING: file deleted on disk but history recording failed; reread document and history before retrying","skill",s,"path",path,"status","HISTORY_PENDING");
+      }
+      try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception indexErr){requestScan(true);yield Map.of("error","INDEX_PENDING: file deleted and history updated; index refresh failed","skill",s,"path",path,"version",v.version(),"revision",v.id(),"status","INDEX_PENDING");}
+      yield Map.of("skill",s,"deleted",path,"version",v.version(),"revision",v.id(),
+                   "observed_at",History.instant(v.time()),"index_pending",true);
      }
      String mode=arg(a,"mode"),text=arg(a,"text");
      if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported");
@@ -882,12 +892,13 @@ final class Knowledge implements AutoCloseable {
   try{
    int n=Math.min(80,k*4);
    TopDocs dense;try(var span=PerfLog.span("search.vector")){dense=s.search(new KnnFloatVectorQuery("vector",vector,n,chunkFilter),n);span.count(dense.scoreDocs.length);}
-   Query terms=new QueryParser("text",queryAnalyzer).parse(QueryParser.escape(text));
-   Query ctxTerms=new QueryParser("context",queryAnalyzer).parse(QueryParser.escape(text));
+   Query terms=parseOptionalQuery("text",text,queryAnalyzer);
+   Query ctxTerms=parseOptionalQuery("context",text,queryAnalyzer);
    boolean hasTerms=terms!=null&&!(terms instanceof BooleanQuery b&&b.clauses().isEmpty());
    TopDocs sparse;try(var span=PerfLog.span("search.bm25")){
-    if(hasTerms){
-     BooleanQuery.Builder textOrCtx=new BooleanQuery.Builder().add(terms,BooleanClause.Occur.SHOULD);
+    if(hasTerms||ctxTerms!=null){
+     BooleanQuery.Builder textOrCtx=new BooleanQuery.Builder();
+     if(hasTerms)textOrCtx.add(terms,BooleanClause.Occur.SHOULD);
      if(ctxTerms!=null&&!(ctxTerms instanceof BooleanQuery cb&&cb.clauses().isEmpty())){
       textOrCtx.add(new BoostQuery(ctxTerms,0.8f),BooleanClause.Occur.SHOULD);
      }

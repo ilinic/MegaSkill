@@ -92,7 +92,7 @@ final class AnalysisWorker implements AutoCloseable {
                     ()->closed||!folders.get().localModel()||Thread.currentThread().isInterrupted()).getFirst();
             }
             if(closed||!folders.get().localModel()||Thread.currentThread().isInterrupted())return;
-            history.saveDocumentCard(job,draft,cardVector);
+            if(history.saveDocumentCard(job,draft,cardVector)==0)return;
             onCardUpdated.accept(job.skill(),job.path());
 
             if(cardVector!=null&&!job.sample().isBlank()){
