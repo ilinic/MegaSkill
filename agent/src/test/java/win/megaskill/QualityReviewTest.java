@@ -82,6 +82,25 @@ class QualityReviewTest {
         assertTrue(hits.isEmpty() || hits.at("/0/stale").asBoolean(), hits.toString());
     }
 
+    @Test void permanentFailureIsCachedAcrossScansAndRestart() throws Exception {
+        Files.writeString(file, "x".repeat(Knowledge.MAX_TEXT));
+        fullScan();
+        Path report=temp.resolve("home/index-errors.json");
+        JsonNode failed=Main.JSON.readTree(report.toFile()).path("files").get(0);
+        assertEquals("TEXT_TOO_LARGE",failed.path("reason").asText());
+        assertEquals("lab/data.md",failed.path("source").asText());
+        fullScan();
+        assertEquals(failed,Main.JSON.readTree(report.toFile()).path("files").get(0));
+        k.close();k=null;
+        k=new Knowledge(temp.resolve("lib"),temp.resolve("home"));
+        KnowledgeIntegrationTest.awaitScan(k,0);
+        assertEquals(failed,Main.JSON.readTree(report.toFile()).path("files").get(0));
+        Files.writeString(file,"recovered apple");
+        fullScan();
+        assertEquals(0,Main.JSON.readTree(report.toFile()).path("count").asInt());
+        assertEquals("recovered apple",search("apple").at("/0/text").asText());
+    }
+
     @Test void confirmedHashMismatchShouldRefreshSearch() throws Exception {
         var stamp = Files.getLastModifiedTime(file);
         Files.writeString(file, "blue moon");

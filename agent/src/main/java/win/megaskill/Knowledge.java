@@ -29,6 +29,7 @@ final class Knowledge implements AutoCloseable {
  final AnalysisWorker analysis;
  final TemporalIndex temporal;
  final Path root;final Embedder embeddings;
+ private final Path indexErrorReport,retryErrorRequest;
  final StandardAnalyzer analyzer=new StandardAnalyzer();
  // Query-side only: drop English/Russian function words so BM25 does not reward "the", "of", "как".
  // The index analyzer is unchanged, so existing indexes stay valid.
@@ -75,6 +76,7 @@ final class Knowledge implements AutoCloseable {
 
  Knowledge(Path root,Path home)throws Exception{
   Files.createDirectories(root);Files.createDirectories(home);this.root=root.toRealPath();
+  indexErrorReport=home.resolve("index-errors.json");retryErrorRequest=home.resolve("retry-index-errors");
   folders=new FolderSettings(home,this.root);
   embeddings=new Embedder(home);
   history=new History(home,this.root,embeddings::tokens);
@@ -209,6 +211,12 @@ final class Knowledge implements AutoCloseable {
  }
  private void periodicCheck(){
   if(closing)return;
+  try{
+   if(Files.deleteIfExists(retryErrorRequest)){
+    synchronized(mutations){writer.deleteDocuments(new Term("index_error","1"));commitIndex();refreshIndex();}
+    requestScan(true);
+   }
+  }catch(IOException e){System.err.println("Cannot reset indexing failures ("+e.getClass().getSimpleName()+")");}
   long interval=watchCoverage?FALLBACK_SCAN_MS:UNWATCHED_SCAN_MS;
   if(System.currentTimeMillis()-lastReconcile>=interval)scanRequested.set(true);
   flushWatchPending(false);
@@ -389,6 +397,7 @@ final class Knowledge implements AutoCloseable {
   synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
   pendingCommits=0;
   lastCommitMs=System.currentTimeMillis();
+  writeIndexErrorReport();
  }
 
  private void emitQueueTelemetry(){
@@ -413,6 +422,7 @@ final class Knowledge implements AutoCloseable {
   long mutationWait=PerfLog.now();
   synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){commitIndex();refreshIndex();}}
   pendingCommits=0;lastCommitMs=System.currentTimeMillis();
+  writeIndexErrorReport();
   if(!closing)lastReconcile=System.currentTimeMillis();
  }
  private void pruneRemovedSources()throws Exception{
@@ -521,13 +531,34 @@ final class Knowledge implements AutoCloseable {
   try{BasicFileAttributes at=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);size=at.size();mtime=at.lastModifiedTime().toMillis();st=stat(id);published=indexedHash(id);}
   catch(Exception e){error("Index error: "+id+" ("+e.getClass().getSimpleName()+")",e);return ProcessResult.FAILED;}
   boolean same=st!=null&&st.getField("size").numericValue().longValue()==size&&st.getField("mtime").numericValue().longValue()==mtime;
-  if(same&&!full){if(st.get("error")!=null)error("Index error: "+id+" ("+st.get("error")+")");return ProcessResult.UNCHANGED;}
+  String hash=null;
+  if(st!=null&&st.get("error")!=null&&st.get("failure_reason")!=null){
+   String reason=st.get("failure_reason");
+   if("FILE_TOO_LARGE".equals(reason)&&size>128L*1024*1024){errors++;return ProcessResult.UNCHANGED;}
+   if(same&&!full){errors++;return ProcessResult.UNCHANGED;}
+   if(!"RETRYABLE".equals(reason)&&st.get("failure_hash")!=null){
+    try{hash=Filesafe.sha(p);}catch(IOException ignored){}
+    if(Objects.equals(hash,st.get("failure_hash"))){errors++;return ProcessResult.UNCHANGED;}
+   }
+  }
+  if(same&&!full&&(st.get("error")==null||st.get("failure_reason")!=null))return ProcessResult.UNCHANGED;
   try(var trace=PerfLog.file(PerfLog.target(id));var span=PerfLog.span("index.file");var watch=PerfLog.watch("index.file")){
    span.count(size);
-   return index(p,id,s,size,mtime,same&&st.get("error")==null,preemptCheck);
+   if(size>128L*1024*1024)throw new IllegalArgumentException("Individual document exceeds 128 MiB safety limit; split it");
+   if(hash==null)try(var hashSpan=PerfLog.span("index.hash")){hash=Filesafe.sha(p);hashSpan.count(size);}
+   return index(p,id,s,size,mtime,same&&st.get("error")==null,preemptCheck,hash);
   }
   catch(CancellationException e){throw e;}
-  catch(Exception e){String why=e.getClass().getSimpleName();PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);error("Index error: "+id+" ("+why+")",e);{long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){if(Objects.equals(published,indexedHash(id))){writer.deleteDocuments(new Term("source",id));putStat(id,s,size,mtime,why);refreshIndex();}}}}return ProcessResult.CHANGED;}
+  catch(Exception e){
+   String why=e.getClass().getSimpleName(),reason=failureReason(e);
+   PerfLog.sqlFailure(e);PerfLog.event("index.failure",0,0,0,0,0,why);
+   error("Index error: "+id+" ("+reason+": "+why+")",e);
+   long mutationWait=PerfLog.now();synchronized(mutations){try(var mutationSpan=PerfLog.lockSpan("mutation.lock",mutationWait)){
+    if(Objects.equals(published,indexedHash(id))){
+     writer.deleteDocuments(new Term("source",id));putStat(id,s,size,mtime,why,reason,hash);refreshIndex();
+    }
+   }}return ProcessResult.CHANGED;
+  }
  }
  private int indexedFiles(){try{IndexSearcher s=manager.acquire();try{return s.count(new TermQuery(new Term("kind","source")));}finally{manager.release(s);}}catch(IOException e){return -1;}}
  private String indexedHash(String id)throws IOException{
@@ -556,16 +587,60 @@ final class Knowledge implements AutoCloseable {
  }
  /** Caller holds mutations. Shares the "source" term, so replacing or deleting a source also drops its stat. */
  private void putStat(String id,String skill,long size,long mtime,String error)throws IOException{
+  putStat(id,skill,size,mtime,error,null,null);
+ }
+ private void putStat(String id,String skill,long size,long mtime,String error,String reason,String hash)throws IOException{
   Document d=new Document();d.add(new StringField("stat",id,Field.Store.NO));d.add(new StringField("source",id,Field.Store.YES));d.add(new StringField("skill",skill,Field.Store.YES));
-  d.add(new StringField("kind","stat",Field.Store.NO));d.add(new StoredField("size",size));d.add(new StoredField("mtime",mtime));if(error!=null)d.add(new StoredField("error",error));
+  d.add(new StringField("kind","stat",Field.Store.NO));d.add(new StoredField("size",size));d.add(new StoredField("mtime",mtime));if(error!=null){
+   d.add(new StoredField("error",error));d.add(new StringField("index_error","1",Field.Store.NO));
+   d.add(new StoredField("failure_reason",reason==null?"RETRYABLE":reason));
+   d.add(new StoredField("failed_at",System.currentTimeMillis()));
+   if(hash!=null)d.add(new StoredField("failure_hash",hash));
+  }
   writer.updateDocument(new Term("stat",id),d);
+ }
+ static String failureReason(Throwable e){
+  for(Throwable c=e;c!=null;c=c.getCause()){
+   String name=c.getClass().getSimpleName(),msg=c.getMessage();
+   if(name.equals("EncryptedDocumentException")||name.equals("InvalidPasswordException"))return "PASSWORD_PROTECTED";
+   if(c instanceof IllegalArgumentException&&msg!=null){
+    if(msg.equals("Individual document exceeds 128 MiB safety limit; split it"))return "FILE_TOO_LARGE";
+    if(msg.equals("Document too large")||msg.equals("Document too large; split it")||msg.equals("Extracted text too large; split document"))return "TEXT_TOO_LARGE";
+    if(msg.equals("Unsupported file type"))return "UNSUPPORTED";
+   }
+  }
+  return "RETRYABLE";
+ }
+ /** Local-only report. Lucene stats persist skip decisions across normal restarts. */
+ private void writeIndexErrorReport(){
+  Path tmp=null;
+  try{
+   var report=Main.JSON.createObjectNode();var entries=report.putArray("files");
+   IndexSearcher searcher=manager.acquire();
+   try{
+    ScoreDoc after=null;Query q=new TermQuery(new Term("index_error","1"));
+    while(true){TopDocs hits=searcher.searchAfter(after,q,256);if(hits.scoreDocs.length==0)break;
+     for(ScoreDoc sd:hits.scoreDocs){Document d=searcher.storedFields().document(sd.doc);var entry=entries.addObject();
+      entry.put("source",d.get("source"));entry.put("reason",d.get("failure_reason"));entry.put("exception",d.get("error"));
+      entry.put("size_bytes",d.getField("size").numericValue().longValue());
+      entry.put("modified_ms",d.getField("mtime").numericValue().longValue());
+      entry.put("failed_at_ms",d.getField("failed_at").numericValue().longValue());
+     }after=hits.scoreDocs[hits.scoreDocs.length-1];
+    }
+   }finally{manager.release(searcher);}
+   report.put("count",entries.size());
+   tmp=Files.createTempFile(indexErrorReport.getParent(),"index-errors-",".tmp");
+   Main.JSON.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(),report);
+   try{Files.move(tmp,indexErrorReport,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
+   catch(AtomicMoveNotSupportedException e){Files.move(tmp,indexErrorReport,StandardCopyOption.REPLACE_EXISTING);}
+  }catch(Exception e){System.err.println("Cannot write local index error report ("+e.getClass().getSimpleName()+")");}
+  finally{if(tmp!=null)try{Files.deleteIfExists(tmp);}catch(IOException ignored){}}
  }
  private Document base(String id,String skill,String hash,String kind){
   Document d=new Document();d.add(new StringField("source",id,Field.Store.YES));d.add(new StringField("skill",skill,Field.Store.YES));d.add(new StringField("kind",kind,Field.Store.NO));d.add(new StoredField("version",hash));return d;
  }
  /** Returns CHANGED, UNCHANGED, or PREEMPTED. Never publishes partial chunks to Lucene. */
- private ProcessResult index(Path p,String id,String skill,long size,long mtime,boolean statCurrent,BooleanSupplier preemptCheck)throws Exception{
-  String hash;try(var span=PerfLog.span("index.hash")){hash=Filesafe.sha(p);span.count(size);}
+ private ProcessResult index(Path p,String id,String skill,long size,long mtime,boolean statCurrent,BooleanSupplier preemptCheck,String hash)throws Exception{
   String path=inSkill(id,skill);
   History.Head head=history.head(skill,path);
   if(head==null&&skill.startsWith(FolderSettings.PREFIX))synchronized(mutations){

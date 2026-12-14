@@ -25,6 +25,18 @@ class LocalModelTest {
   assertFalse(AnalysisWorker.interesting("## 2. Experimental results and limitations"));
   assertFalse(AnalysisWorker.interesting("A completely ordinary paragraph about the weather."));
  }
+ @Test void preparedRuntimeIsReusedWithoutOverwriting()throws Exception{
+  Path zip=temp.resolve("runtime.zip"),runtime=temp.resolve("runtime");
+  try(var out=new ZipOutputStream(Files.newOutputStream(zip))){
+   out.putNextEntry(new ZipEntry("llama-server.exe"));out.write(new byte[]{1,2,3});out.closeEntry();
+  }
+  Path exe=LocalModel.prepareRuntime(zip,runtime);
+  var stamp=java.nio.file.attribute.FileTime.fromMillis(1000000000000L);
+  Files.setLastModifiedTime(exe,stamp);
+  assertEquals(exe,LocalModel.prepareRuntime(zip,runtime));
+  assertEquals(stamp,Files.getLastModifiedTime(exe));
+  assertArrayEquals(new byte[]{1,2,3},Files.readAllBytes(exe));
+ }
  @Test void rejectsZipTraversal()throws Exception{
   Path zip=temp.resolve("bad.zip");
   try(var out=new ZipOutputStream(Files.newOutputStream(zip))){
