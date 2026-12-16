@@ -1059,24 +1059,36 @@ final class Knowledge implements AutoCloseable {
   IndexSearcher s=manager.acquire();
   try{
    int n=Math.min(80,k*4);
-   TopDocs dense;try(var span=PerfLog.span("search.vector")){dense=s.search(new KnnFloatVectorQuery("vector",vector,n,chunkFilter),n);span.count(dense.scoreDocs.length);}
    Query terms=parseOptionalQuery("text",text,queryAnalyzer);
    Query ctxTerms=parseOptionalQuery("context",text,queryAnalyzer);
    boolean hasTerms=terms!=null&&!(terms instanceof BooleanQuery b&&b.clauses().isEmpty());
-   TopDocs sparse;try(var span=PerfLog.span("search.bm25")){
-    if(hasTerms||ctxTerms!=null){
-     BooleanQuery.Builder textOrCtx=new BooleanQuery.Builder();
-     if(hasTerms)textOrCtx.add(terms,BooleanClause.Occur.SHOULD);
-     if(ctxTerms!=null&&!(ctxTerms instanceof BooleanQuery cb&&cb.clauses().isEmpty())){
-      textOrCtx.add(new BoostQuery(ctxTerms,0.8f),BooleanClause.Occur.SHOULD);
-     }
-     sparse=s.search(new BooleanQuery.Builder().add(chunkFilter,BooleanClause.Occur.FILTER).add(textOrCtx.build(),BooleanClause.Occur.MUST).build(),n);
-    }else sparse=new TopDocs(new TotalHits(0,TotalHits.Relation.EQUAL_TO),new ScoreDoc[0]);
-    span.count(sparse.scoreDocs.length);
+   Query textOrCtx=null;
+   if(hasTerms||ctxTerms!=null){
+    BooleanQuery.Builder tc=new BooleanQuery.Builder();
+    if(hasTerms)tc.add(terms,BooleanClause.Occur.SHOULD);
+    if(ctxTerms!=null&&!(ctxTerms instanceof BooleanQuery cb&&cb.clauses().isEmpty()))tc.add(new BoostQuery(ctxTerms,0.8f),BooleanClause.Occur.SHOULD);
+    textOrCtx=tc.build();
+   }
+   // Superseded versions are retrieved in their own, smaller candidate pool: many near-identical old revisions of a
+   // document must not push the current one out of the dense/BM25 candidate lists before attenuation is applied.
+   List<Query> pools=new ArrayList<>();List<Integer> sizes=new ArrayList<>();
+   if(includeSuperseded){
+    pools.add(new BooleanQuery.Builder().add(chunkFilter,BooleanClause.Occur.FILTER).add(new TermQuery(new Term("superseded","1")),BooleanClause.Occur.MUST_NOT).build());sizes.add(n);
+    pools.add(new BooleanQuery.Builder().add(chunkFilter,BooleanClause.Occur.FILTER).add(new TermQuery(new Term("superseded","1")),BooleanClause.Occur.FILTER).build());sizes.add(Math.max(k,n/2));
+   }else{pools.add(chunkFilter);sizes.add(n);}
+   List<TopDocs> lists=new ArrayList<>();List<String> kinds=new ArrayList<>();
+   for(int pi=0;pi<pools.size();pi++){
+    Query pool=pools.get(pi);int size=sizes.get(pi);
+    try(var span=PerfLog.span("search.vector")){TopDocs dense=s.search(new KnnFloatVectorQuery("vector",vector,size,pool),size);span.count(dense.scoreDocs.length);lists.add(dense);kinds.add("semantic");}
+    if(textOrCtx!=null)try(var span=PerfLog.span("search.bm25")){
+     TopDocs sparse=s.search(new BooleanQuery.Builder().add(pool,BooleanClause.Occur.FILTER).add(textOrCtx,BooleanClause.Occur.MUST).build(),size);
+     span.count(sparse.scoreDocs.length);lists.add(sparse);kinds.add("keyword");
+    }
    }
    Map<String,Double> cardBoost=new HashMap<>();
    try(var span=PerfLog.span("search.card")){
-    TopDocs cardHits=s.search(new KnnFloatVectorQuery("vector",vector,Math.min(30,k*3),cardFilter),Math.min(30,k*3));
+    Query activeCards=new BooleanQuery.Builder().add(cardFilter,BooleanClause.Occur.FILTER).add(new TermQuery(new Term("superseded","1")),BooleanClause.Occur.MUST_NOT).build();
+    TopDocs cardHits=s.search(new KnnFloatVectorQuery("vector",vector,Math.min(30,k*3),activeCards),Math.min(30,k*3));
     for(int ci=0;ci<cardHits.scoreDocs.length;ci++){
      String src=s.storedFields().document(cardHits.scoreDocs[ci].doc).get("source");
      if(src!=null)cardBoost.merge(src,0.25/(1.0+ci*0.15),Math::max);
@@ -1085,7 +1097,7 @@ final class Knowledge implements AutoCloseable {
    }
    try(var span=PerfLog.span("search.fusion")){
    Map<Integer,Double> rank=new HashMap<>();Map<Integer,List<String>> matched=new HashMap<>();
-   int j=0;for(TopDocs hits:List.of(dense,sparse)){String how=j++==0?"semantic":"keyword";int i=0;for(ScoreDoc d:hits.scoreDocs){rank.merge(d.doc,1.0/(60+ ++i),Double::sum);matched.computeIfAbsent(d.doc,x->new ArrayList<>()).add(how);}}
+   for(int li=0;li<lists.size();li++){TopDocs hits=lists.get(li);String how=kinds.get(li);int i=0;for(ScoreDoc d:hits.scoreDocs){rank.merge(d.doc,1.0/(60+ ++i),Double::sum);matched.computeIfAbsent(d.doc,x->new ArrayList<>()).add(how);}}
    Map<Integer,Document> loadedDocs=new HashMap<>();
    for(var entry:rank.entrySet()){
     Document d=s.storedFields().document(entry.getKey());
