@@ -88,7 +88,41 @@ final class History implements AutoCloseable {
                 """);
             cleanupFalseSuperseded(writer);
         } catch(Exception e) { writer.close(); throw e; }
-        try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);}catch(Exception e){writer.close();throw e;}
+        try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);clearSupersededByMarked(writer);}catch(Exception e){writer.close();throw e;}
+    }
+
+    /**
+     * True when the document's current text carries an explicit SUPERSEDED marker (SupersedeMarker) in its first or
+     * last chunk. Such a document is itself obsolete, so it must never count as the newer version of another document.
+     */
+    boolean explicitlySuperseded(long document)throws SQLException {
+        try(var c=open()){return explicitlySuperseded(c,document);}
+    }
+    private static boolean explicitlySuperseded(Connection c,long document)throws SQLException {
+        int revision;String path;
+        try(var p=sql(c,"SELECT revision,path FROM live_catalog WHERE document=?",document);var r=p.executeQuery()){
+            if(!r.next())return false;
+            revision=r.getInt(1);path=r.getString(2);
+        }
+        for(String order:List.of("ASC","DESC")){
+            try(var p=sql(c,"SELECT ch.body FROM version_chunks vc JOIN chunks ch ON vc.chunk=ch.id WHERE vc.revision=? AND vc.original=0 AND trim(ch.body)<>'' ORDER BY vc.pos "+order+" LIMIT 1",revision);
+                var r=p.executeQuery()){
+                if(r.next()&&SupersedeMarker.find(r.getString(1),path)!=null)return true;
+            }
+        }
+        return false;
+    }
+    /** Local-model verdicts naming an explicitly superseded document as the replacement are false; clear them. */
+    private static void clearSupersededByMarked(Connection c)throws SQLException {
+        List<long[]> marks=new ArrayList<>();
+        try(var p=sql(c,"SELECT document,superseded_by_document FROM document_cards WHERE superseded_by_document IS NOT NULL");var r=p.executeQuery()){
+            while(r.next())marks.add(new long[]{r.getLong(1),r.getLong(2)});
+        }
+        long now=System.currentTimeMillis();
+        for(long[] m:marks){
+            if(explicitlySuperseded(c,m[1]))
+                update(c,"UPDATE document_cards SET superseded_by_document=NULL,superseded_by_path=NULL,superseded_reason=NULL,card_version=card_version+1,updated=? WHERE document=?",now,m[0]);
+        }
     }
 
     Connection open() throws SQLException {try(var timing=PerfLog.span("sqlite.open")){
@@ -726,7 +760,7 @@ final class History implements AutoCloseable {
     }
 
     boolean markSuperseded(long olderDoc,long newerDoc,String newerPath,String reason)throws SQLException {
-        if(olderDoc==newerDoc)return false;
+        if(olderDoc==newerDoc||explicitlySuperseded(newerDoc))return false;
         long waiting=PerfLog.now();
         synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.supersede.lock",waiting)){
             try(var p=sql(writer,"""

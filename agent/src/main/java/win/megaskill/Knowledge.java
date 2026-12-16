@@ -742,6 +742,8 @@ final class Knowledge implements AutoCloseable {
   try(var chunks=PerfLog.span("index.chunks")){
   Document source=base(id,skill,hash,"source");
   String firstChunk=null,lastChunk=null;
+  // Ignore a local-model verdict whose "newer" document is itself explicitly marked SUPERSEDED.
+  boolean cardSuperseded=card!=null&&card.supersededByDocument()!=null&&!history.explicitlySuperseded(card.supersededByDocument());
   source.add(new StoredField("revision",head.id()));
   source.add(new StoredField("card_ver",cardVer));
   source.add(new StoredField("schema",INDEX_SCHEMA));
@@ -760,12 +762,12 @@ final class Knowledge implements AutoCloseable {
     window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
     if(window.size()==AdaptiveBatch.MAX_ITEMS){
      if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime);window.clear();offsets.clear();
+     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime,cardSuperseded);window.clear();offsets.clear();
     }
    }
    if(!window.isEmpty()){
     if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-    appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime);
+    appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime,cardSuperseded);
    }
   }
   // An explicit "SUPERSEDED" marker written in the document wins over the local-model verdict, which may never run.
@@ -781,7 +783,7 @@ final class Knowledge implements AutoCloseable {
   if(card!=null && card.vector()!=null){
    Document cardDoc=base(id,skill,hash,"card");
    cardDoc.add(new StringField("doc_type",docType,Field.Store.YES));
-   cardDoc.add(new StringField("superseded",card.supersededByDocument()!=null||marker!=null?"1":"0",Field.Store.YES));
+   cardDoc.add(new StringField("superseded",cardSuperseded||marker!=null?"1":"0",Field.Store.YES));
    cardDoc.add(new LongPoint("modified",mtime));
    String ctxText=card.contextText();
    if(!ctxText.isBlank())cardDoc.add(new TextField("text",ctxText,Field.Store.NO));
@@ -795,17 +797,17 @@ final class Knowledge implements AutoCloseable {
   }finally{activeDocumentId=-1L;}
  }
  private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
-                           String id,String skill,String hash,History.Head head,History.DocumentCard card,String docType,long mtime)throws Exception{
+                           String id,String skill,String hash,History.Head head,History.DocumentCard card,String docType,long mtime,boolean cardSuperseded)throws Exception{
   var vectors=History.cachedBatch(cache,window,embeddings,()->closing);
   String ctxText=card==null?"":card.contextText();
-  String supFlag=card!=null&&card.supersededByDocument()!=null?"1":"0";
+  String supFlag=cardSuperseded?"1":"0";
   for(int i=0;i<window.size();i++){
    Document d=base(id,skill,hash,"chunk");
    d.add(new TextField("text",window.get(i).text(),Field.Store.YES));
    d.add(new StringField("doc_type",docType,Field.Store.YES));
    d.add(new StringField("superseded",supFlag,Field.Store.YES));
    if(card!=null && !card.topic().isBlank())d.add(new StoredField("topic",card.topic()));
-   if(card!=null && card.supersededByPath()!=null)d.add(new StoredField("superseded_by",card.supersededByPath()));
+   if(cardSuperseded && card.supersededByPath()!=null)d.add(new StoredField("superseded_by",card.supersededByPath()));
    if(!ctxText.isBlank())d.add(new TextField("context",ctxText,Field.Store.NO));
    d.add(new StoredField("offset",offsets.get(i)));
    d.add(new StoredField("revision",head.id()));

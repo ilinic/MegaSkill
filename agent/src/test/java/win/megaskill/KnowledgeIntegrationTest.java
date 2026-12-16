@@ -148,6 +148,16 @@ class KnowledgeIntegrationTest {
    JsonNode old=null;for(JsonNode r:all.path("results"))if(r.path("path").asText().equals("knowledge/spec-v1.md"))old=r;
    assertNotNull(old);assertEquals("knowledge/spec-v2.md",old.path("superseded_by").asText());
    assertFalse(paths(call(k,"search_knowledge",q+",\"include_superseded\":false}")).contains("knowledge/spec-v1.md"));
+   // A document that marks itself SUPERSEDED can never be recorded as the newer version of another document.
+   long v1=-1,v2=-1;
+   try(var c=k.history.open();var st=c.createStatement();var r=st.executeQuery("SELECT path,document,revision FROM live_catalog WHERE skill='sup'")){
+    while(r.next()){if(r.getString(1).equals("knowledge/spec-v1.md"))v1=r.getLong(2);if(r.getString(1).equals("knowledge/spec-v2.md"))v2=r.getLong(2);}
+   }
+   assertTrue(k.history.explicitlySuperseded(v1));assertFalse(k.history.explicitlySuperseded(v2));
+   try(var c=k.history.open();var st=c.createStatement()){
+    st.executeUpdate("INSERT OR REPLACE INTO document_cards(document,revision,doc_type,topic,summary,terms,context_header,updated) SELECT "+v2+",revision,'spec','t','s','[]','',0 FROM live_catalog WHERE document="+v2);
+   }
+   assertFalse(k.history.markSuperseded(v2,v1,"knowledge/spec-v1.md","test"));
   }
  }
 }

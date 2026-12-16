@@ -95,7 +95,8 @@ final class AnalysisWorker implements AutoCloseable {
             if(history.saveDocumentCard(job,draft,cardVector)==0)return;
             onCardUpdated.accept(job.skill(),job.path());
 
-            if(cardVector!=null&&!job.sample().isBlank()){
+            // A document that declares itself SUPERSEDED is never the newer version of anything.
+            if(cardVector!=null&&!job.sample().isBlank()&&!history.explicitlySuperseded(job.document())){
                 LocalModel m=model.get();
                 if(m!=null){
                     for(var cand:history.findSupersedeCandidates(job.document(),job.revision(),job.skill(),job.path(),draft.docType(),cardVector,2)){
