@@ -128,6 +128,17 @@ class KnowledgeIntegrationTest {
    JsonNode boosted=call(k,"search_knowledge",q+",\"top_k\":2}");
    assertEquals("knowledge/new-volcano.md",paths(boosted).get(0));
    assertEquals(2,paths(call(k,"search_knowledge",q+",\"top_k\":2,\"recency_half_life_days\":0}")).size());
+   // sort=modified reorders the relevance-selected results newest first.
+   assertEquals(List.of("knowledge/new-volcano.md","knowledge/old-volcano.md"),paths(call(k,"search_knowledge",q+",\"top_k\":2,\"recency_half_life_days\":0,\"sort\":\"modified\"}")));
+   assertTrue(call(k,"search_knowledge",q+",\"sort\":\"date\"}").has("error"));
+   // At most two excerpts per file by default; max_per_document raises the cap.
+   String lq="{\"skill\":\"dates\",\"path_prefix\":\"long\",\"query\":\"volcano tremor monitoring\",\"top_k\":10";
+   long tl=System.currentTimeMillis();
+   Files.createDirectories(skill.resolve("long"));
+   Files.writeString(skill.resolve("long/report.md"),("Volcano tremor monitoring paragraph with gas readings and crater observations. ".repeat(15)+"\n\n").repeat(12));
+   awaitScan(k,tl);
+   assertEquals(2,paths(call(k,"search_knowledge",lq+"}")).size());
+   assertTrue(paths(call(k,"search_knowledge",lq+",\"max_per_document\":10}")).size()>2);
    assertTrue(call(k,"search_knowledge",q+",\"modified_after\":\"last week\"}").has("error"));
    assertTrue(call(k,"search_knowledge",q+",\"modified_after\":\"2026-12-02\",\"modified_before\":\"2026-12-01\"}").has("error"));
   }

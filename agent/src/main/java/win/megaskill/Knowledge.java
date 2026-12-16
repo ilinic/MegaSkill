@@ -50,6 +50,7 @@ final class Knowledge implements AutoCloseable {
  // next full scan. 2 = indexed file modification time ("modified") for date filters and the freshness boost.
  // 3 = explicit SUPERSEDED markers in the document text (SupersedeMarker).
  static final int INDEX_SCHEMA=3;
+ static final int DEFAULT_MAX_PER_DOCUMENT=2;
  static final int COMMIT_EVERY=64;
  static final long COMMIT_MAX_DELAY_MS=10_000L;
  static final long LARGE_FILE_BYTES=512L*1024L;
@@ -972,7 +973,8 @@ final class Knowledge implements AutoCloseable {
     Long after=Recency.bound(a,"modified_after"),before=Recency.bound(a,"modified_before");
     if(after!=null&&before!=null&&after>=before)throw new IllegalArgumentException("modified_after must be earlier than modified_before");
     yield search(s,arg(a,"query"),num(a,"top_k",10,1,20),a.path("doc_type").asText(null),a.path("include_superseded").asBoolean(true),a.path("path_prefix").asText(null),
-        after,before,num(a,"recency_half_life_days",Recency.DEFAULT_HALF_LIFE_DAYS,0,Recency.MAX_HALF_LIFE_DAYS));
+        after,before,num(a,"recency_half_life_days",Recency.DEFAULT_HALF_LIFE_DAYS,0,Recency.MAX_HALF_LIFE_DAYS),
+        num(a,"max_per_document",DEFAULT_MAX_PER_DOCUMENT,1,20),"modified".equals(a.path("sort").asText("relevance")));
    }
    case "get_knowledge_map"->history.knowledgeMap(s,a.path("prefix").asText(null),a.path("doc_type").asText(null),num(a,"max_groups",15,1,50),num(a,"docs_per_group",3,1,10));
    case "get_history"->history.list(s,arg(a,"path"),a);
@@ -1032,7 +1034,7 @@ final class Knowledge implements AutoCloseable {
   return vector;
  }
  private Object search(String skill,String text,int k)throws Exception{
-  return search(skill,text,k,null,true,null,null,null,Recency.DEFAULT_HALF_LIFE_DAYS);
+  return search(skill,text,k,null,true,null,null,null,Recency.DEFAULT_HALF_LIFE_DAYS,DEFAULT_MAX_PER_DOCUMENT,false);
  }
  private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix,Long modifiedAfter,Long modifiedBefore){
   BooleanQuery.Builder b=new BooleanQuery.Builder()
@@ -1051,7 +1053,7 @@ final class Knowledge implements AutoCloseable {
   return b.build();
  }
  private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix,
-                       Long modifiedAfter,Long modifiedBefore,int halfLifeDays)throws Exception{
+                       Long modifiedAfter,Long modifiedBefore,int halfLifeDays,int maxPerDocument,boolean newestFirst)throws Exception{
   float[] vector=queryVector(text);
   Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
   Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
@@ -1114,8 +1116,12 @@ final class Knowledge implements AutoCloseable {
     entry.setValue(entry.getValue()*mult);
    }
    List<Map<String,Object>> results=new ArrayList<>();
-   for(var hit:rank.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).limit(k).toList()){
+   // At most maxPerDocument chunks per file, so one long or chatty document does not fill the whole result list.
+   Map<String,Integer> perDocument=new HashMap<>();
+   for(var hit:rank.entrySet().stream().sorted(Map.Entry.<Integer,Double>comparingByValue().reversed()).toList()){
+    if(results.size()>=k)break;
     Document d=loadedDocs.get(hit.getKey());
+    if(perDocument.merge(d.get("source"),1,Integer::sum)>maxPerDocument)continue;
     Map<String,Object> item=new LinkedHashMap<>();
     item.put("path",inSkill(d.get("source"),skill));
     item.put("version",d.get("version"));
@@ -1131,6 +1137,8 @@ final class Knowledge implements AutoCloseable {
     if(d.get("superseded_by")!=null)item.put("superseded_by",d.get("superseded_by"));
     results.add(item);
    }
+   // sort=modified: the relevance-selected results, newest file first (stable for equal or unknown times).
+   if(newestFirst)results.sort(Comparator.comparing((Map<String,Object> r)->Objects.toString(r.get("modified_at"),"")).reversed());
    span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning);
    }
   }finally{manager.release(s);}

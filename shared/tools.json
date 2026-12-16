@@ -132,6 +132,17 @@
           "minimum": 0,
           "maximum": 3650,
           "description": "Freshness boost: recently modified files score up to 10% higher, halving every N days (default 90). 0 disables it."
+        },
+        "max_per_document": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Maximum excerpts returned from one file (default 2), so one long document does not fill the result list."
+        },
+        "sort": {
+          "type": "string",
+          "enum": ["relevance", "modified"],
+          "description": "Order of the returned results: relevance (default) or modified (newest file first). Results are always selected by relevance first; modified only reorders them."
         }
       },
       "required": [
