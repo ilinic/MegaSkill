@@ -148,7 +148,7 @@ class KnowledgeIntegrationTest {
    JsonNode all=call(k,"search_knowledge",q+",\"top_k\":5}");
    assertEquals("knowledge/spec-v2.md",paths(all).get(0));
    assertEquals("knowledge/spec-v2.md",paths(call(k,"search_knowledge",q+",\"top_k\":1}")).get(0));
-   JsonNode old=null;for(JsonNode r:all.path("results"))if(r.path("path").asText().equals("knowledge/spec-v1.md"))old=r;
+   JsonNode old=null;for(JsonNode r:all.path("results"))if(old==null&&!r.path("path").asText().equals("knowledge/spec-v2.md"))old=r;
    assertNotNull(old);assertEquals("knowledge/spec-v2.md",old.path("superseded_by").asText());
    assertFalse(paths(call(k,"search_knowledge",q+",\"include_superseded\":false}")).contains("knowledge/spec-v1.md"));
    // A document that marks itself SUPERSEDED can never be recorded as the newer version of another document.
