@@ -132,4 +132,22 @@ class KnowledgeIntegrationTest {
    assertTrue(call(k,"search_knowledge",q+",\"modified_after\":\"2026-12-02\",\"modified_before\":\"2026-12-01\"}").has("error"));
   }
  }
+ @Test void explicitSupersededMarkerDemotesAndFilters()throws Exception{
+  Path home=Path.of(System.getProperty("megaskill.test.home",temp.resolve("home").toString()));
+  Path root=temp.resolve("lib-sup"),skill=root.resolve("sup");Files.createDirectories(skill.resolve("knowledge"));
+  Files.writeString(skill.resolve("SKILL.md"),"---\nname: sup\ndescription: test\n---\nUse the knowledge folder.\n");
+  String body="Architecture of the data core and source adapters: canonical records, cursors, rights and adapter contract.";
+  Files.writeString(skill.resolve("knowledge/spec-v1.md"),"# Spec 1\n\n"+body+" Draft wording one.\n\n> **SUPERSEDED** by [Spec 2](spec-v2.md): history only.\n");
+  Files.writeString(skill.resolve("knowledge/spec-v2.md"),"# Spec 2\n\n"+body+" Final wording two.\n");
+  long t0=System.currentTimeMillis();
+  try(Knowledge k=new Knowledge(root,home)){
+   awaitScan(k,t0);
+   String q="{\"skill\":\"sup\",\"path_prefix\":\"knowledge\",\"query\":\"data core source adapters architecture\"";
+   JsonNode all=call(k,"search_knowledge",q+",\"top_k\":5}");
+   assertEquals("knowledge/spec-v2.md",paths(all).get(0));
+   JsonNode old=null;for(JsonNode r:all.path("results"))if(r.path("path").asText().equals("knowledge/spec-v1.md"))old=r;
+   assertNotNull(old);assertEquals("knowledge/spec-v2.md",old.path("superseded_by").asText());
+   assertFalse(paths(call(k,"search_knowledge",q+",\"include_superseded\":false}")).contains("knowledge/spec-v1.md"));
+  }
+ }
 }

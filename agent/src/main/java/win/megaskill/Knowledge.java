@@ -48,7 +48,8 @@ final class Knowledge implements AutoCloseable {
  static final long FULL_SCAN_MS=24*60*60*1000L;
  // Bump when chunk/card fields change; blocks written by an older schema are rebuilt (from cached embeddings) on the
  // next full scan. 2 = indexed file modification time ("modified") for date filters and the freshness boost.
- static final int INDEX_SCHEMA=2;
+ // 3 = explicit SUPERSEDED markers in the document text (SupersedeMarker).
+ static final int INDEX_SCHEMA=3;
  static final int COMMIT_EVERY=64;
  static final long COMMIT_MAX_DELAY_MS=10_000L;
  static final long LARGE_FILE_BYTES=512L*1024L;
@@ -740,6 +741,7 @@ final class Knowledge implements AutoCloseable {
   try{
   try(var chunks=PerfLog.span("index.chunks")){
   Document source=base(id,skill,hash,"source");
+  String firstChunk=null,lastChunk=null;
   source.add(new StoredField("revision",head.id()));
   source.add(new StoredField("card_ver",cardVer));
   source.add(new StoredField("schema",INDEX_SCHEMA));
@@ -753,6 +755,8 @@ final class Knowledge implements AutoCloseable {
     if(closing)throw new CancellationException();
     String chunk=rows.getString("body");
     if(chunk.isBlank())continue;
+    if(firstChunk==null)firstChunk=chunk;
+    lastChunk=chunk;
     window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
     if(window.size()==AdaptiveBatch.MAX_ITEMS){
      if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
@@ -764,10 +768,20 @@ final class Knowledge implements AutoCloseable {
     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime);
    }
   }
+  // An explicit "SUPERSEDED" marker written in the document wins over the local-model verdict, which may never run.
+  SupersedeMarker.Marker marker=History.isSupersedeProtected(path,docType)?null:SupersedeMarker.find(firstChunk,path);
+  if(marker==null&&!History.isSupersedeProtected(path,docType)&&lastChunk!=null&&lastChunk!=firstChunk)marker=SupersedeMarker.find(lastChunk,path);
+  if(marker!=null){
+   for(Document d:block){
+    if(d.getField("superseded")==null)continue;
+    d.removeFields("superseded");d.add(new StringField("superseded","1",Field.Store.YES));
+    if(d.get("superseded_by")==null&&marker.target()!=null)d.add(new StoredField("superseded_by",marker.target()));
+   }
+  }
   if(card!=null && card.vector()!=null){
    Document cardDoc=base(id,skill,hash,"card");
    cardDoc.add(new StringField("doc_type",docType,Field.Store.YES));
-   cardDoc.add(new StringField("superseded",card.supersededByDocument()!=null?"1":"0",Field.Store.YES));
+   cardDoc.add(new StringField("superseded",card.supersededByDocument()!=null||marker!=null?"1":"0",Field.Store.YES));
    cardDoc.add(new LongPoint("modified",mtime));
    String ctxText=card.contextText();
    if(!ctxText.isBlank())cardDoc.add(new TextField("text",ctxText,Field.Store.NO));

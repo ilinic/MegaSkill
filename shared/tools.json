@@ -107,7 +107,7 @@
         },
         "include_superseded": {
           "type": "boolean",
-          "description": "Include superseded documents (default true; superseded hits are attenuated and annotated)."
+          "description": "Include superseded documents (default true; superseded hits are attenuated and annotated). A document is superseded by local analysis or by an explicit marker line starting with SUPERSEDED (e.g. > **SUPERSEDED** by [new](new.md)) in its first or last section."
         },
         "path_prefix": {
           "type": "string",
