@@ -43,8 +43,12 @@ final class Knowledge implements AutoCloseable {
  // Cooperative shutdown: interrupting Lucene I/O closes its channels and can leave the IndexWriter unusable.
  private volatile boolean closing;
  private volatile long lastScan;
- // Fast scans trust unchanged size+mtime; a full SHA-256 reconciliation runs at startup, hourly and on explicit request.
- static final long FULL_SCAN_MS=60*60*1000L;
+ // Fast scans trust unchanged size+mtime; the watcher reports edits as they happen. A full SHA-256 reconciliation
+ // (re-reads every byte) runs at startup, daily and on explicit request to catch edits that keep size and mtime.
+ static final long FULL_SCAN_MS=24*60*60*1000L;
+ // Bump when chunk/card fields change; blocks written by an older schema are rebuilt (from cached embeddings) on the
+ // next full scan. 2 = indexed file modification time ("modified") for date filters and the freshness boost.
+ static final int INDEX_SCHEMA=2;
  static final int COMMIT_EVERY=64;
  static final long COMMIT_MAX_DELAY_MS=10_000L;
  static final long LARGE_FILE_BYTES=512L*1024L;
@@ -234,11 +238,18 @@ final class Knowledge implements AutoCloseable {
   private List<Path> currentEntries=List.of();
   private int entryIdx;
   private boolean done;
+  // Full scans hash every file, so they first walk metadata only and enqueue the files changed within
+  // Recency.RECENT_WINDOW_MS newest first; the second, ordinary pass then skips those files.
+  private boolean sweeping;
+  private final Recency.Newest newest;
+  private final Set<Path> swept=new HashSet<>();
 
   ScanCursor(boolean full){
    this.full=full;
    this.sources=folders.get().sources();
    this.stack.push(root);
+   this.sweeping=full;
+   this.newest=full?new Recency.Newest(Recency.RECENT_FIRST_MAX,startedAt-Recency.RECENT_WINDOW_MS):null;
   }
 
   boolean isDone(){return done;}
@@ -248,7 +259,9 @@ final class Knowledge implements AutoCloseable {
    while(added<maxItems&&!done&&!closing){
     if(entryIdx<currentEntries.size()){
      Path p=currentEntries.get(entryIdx++);
-     enqueueDiscovered(p,currentSource);
+     if(sweeping){
+      try{newest.offer(p,Files.getLastModifiedTime(p,LinkOption.NOFOLLOW_LINKS).toMillis());}catch(IOException ignored){}
+     }else if(!swept.contains(p))enqueueDiscovered(p,currentSource);
      added++;
      continue;
     }
@@ -265,11 +278,28 @@ final class Knowledge implements AutoCloseable {
        stack.push(currentSource.path());
       }
      }catch(Exception ignored){}
+    }else if(sweeping){
+     finishSweep();
     }else{
      done=true;
     }
    }
    return added;
+  }
+
+  private void finishSweep(){
+   for(var e:newest.drain()){
+    Path p=e.path();
+    long size=0;
+    try{size=Files.size(p);}catch(IOException ignored){}
+    boolean heavy=size>=LARGE_FILE_BYTES||BINARY.contains(ext(p));
+    // Small recent files jump ahead of the ordinary pass; large/binary ones stay preemptible but still go first.
+    if(indexQueue.enqueue(p,heavy?IndexQueue.Priority.NORMAL_SCAN:IndexQueue.Priority.ACTIVE_PROJECT,full))swept.add(p);
+   }
+   PerfLog.event("index.recent_first",0,0,swept.size(),0,0,"full_scan");
+   sweeping=false;
+   sourceIdx=-1;currentSource=null;currentEntries=List.of();entryIdx=0;
+   stack.clear();stack.push(root);
   }
 
   private void expandDir(Path dir,FolderSettings.Source source){
@@ -571,7 +601,11 @@ final class Knowledge implements AutoCloseable {
   IndexSearcher s=manager.acquire();try{
    Query q=new BooleanQuery.Builder().add(new TermQuery(new Term("source",id)),BooleanClause.Occur.FILTER).add(new TermQuery(new Term("kind","source")),BooleanClause.Occur.FILTER).build();
    TopDocs hits=s.search(q,1);if(hits.scoreDocs.length==0)return 0;
-   var f=s.storedFields().document(hits.scoreDocs[0].doc).getField("card_ver");
+   Document d=s.storedFields().document(hits.scoreDocs[0].doc);
+   // A block from an older index schema never matches, so the caller rebuilds it.
+   var schema=d.getField("schema");
+   if(schema==null||schema.numericValue().intValue()<INDEX_SCHEMA)return 0;
+   var f=d.getField("card_ver");
    return f==null?0:f.numericValue().intValue();
   }finally{manager.release(s);}
  }
@@ -708,6 +742,7 @@ final class Knowledge implements AutoCloseable {
   Document source=base(id,skill,hash,"source");
   source.add(new StoredField("revision",head.id()));
   source.add(new StoredField("card_ver",cardVer));
+  source.add(new StoredField("schema",INDEX_SCHEMA));
   block.add(source);
   try(var db=history.open();var cache=history.open();
       var parts=History.sql(db,"SELECT vc.pos,vc.chunk,ch.body,e.vector FROM version_chunks vc JOIN chunks ch ON vc.chunk=ch.id LEFT JOIN embeddings e ON e.chunk=vc.chunk AND e.model=? WHERE vc.revision=? AND vc.original=0 ORDER BY vc.pos",History.MODEL,head.id());
@@ -721,18 +756,19 @@ final class Knowledge implements AutoCloseable {
     window.add(new History.EmbeddingInput(rows.getLong("chunk"),chunk,rows.getBytes("vector")));offsets.add(rows.getInt("pos"));
     if(window.size()==AdaptiveBatch.MAX_ITEMS){
      if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType);window.clear();offsets.clear();
+     appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime);window.clear();offsets.clear();
     }
    }
    if(!window.isEmpty()){
     if(preemptCheck.getAsBoolean())return ProcessResult.PREEMPTED;
-    appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType);
+    appendChunks(cache,block,window,offsets,id,skill,hash,head,card,docType,mtime);
    }
   }
   if(card!=null && card.vector()!=null){
    Document cardDoc=base(id,skill,hash,"card");
    cardDoc.add(new StringField("doc_type",docType,Field.Store.YES));
    cardDoc.add(new StringField("superseded",card.supersededByDocument()!=null?"1":"0",Field.Store.YES));
+   cardDoc.add(new LongPoint("modified",mtime));
    String ctxText=card.contextText();
    if(!ctxText.isBlank())cardDoc.add(new TextField("text",ctxText,Field.Store.NO));
    cardDoc.add(new KnnFloatVectorField("vector",card.vector(),VectorSimilarityFunction.DOT_PRODUCT));
@@ -745,7 +781,7 @@ final class Knowledge implements AutoCloseable {
   }finally{activeDocumentId=-1L;}
  }
  private void appendChunks(java.sql.Connection cache,List<Document> block,List<History.EmbeddingInput> window,List<Integer> offsets,
-                           String id,String skill,String hash,History.Head head,History.DocumentCard card,String docType)throws Exception{
+                           String id,String skill,String hash,History.Head head,History.DocumentCard card,String docType,long mtime)throws Exception{
   var vectors=History.cachedBatch(cache,window,embeddings,()->closing);
   String ctxText=card==null?"":card.contextText();
   String supFlag=card!=null&&card.supersededByDocument()!=null?"1":"0";
@@ -760,6 +796,8 @@ final class Knowledge implements AutoCloseable {
    d.add(new StoredField("offset",offsets.get(i)));
    d.add(new StoredField("revision",head.id()));
    d.add(new StoredField("observed_at",History.instant(head.time())));
+   d.add(new LongPoint("modified",mtime));
+   d.add(new StoredField("modified_ms",mtime));
    d.add(new KnnFloatVectorField("vector",vectors.get(i),VectorSimilarityFunction.DOT_PRODUCT));
    block.add(d);
   }
@@ -914,7 +952,12 @@ final class Knowledge implements AutoCloseable {
     result.put("indexing",scanning);yield result;
    }
    case "read_document"->read(s,doc(s,arg(a,"path")),num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",16000,1,24000));
-   case "search_knowledge"->search(s,arg(a,"query"),num(a,"top_k",10,1,20),a.path("doc_type").asText(null),a.path("include_superseded").asBoolean(true),a.path("path_prefix").asText(null));
+   case "search_knowledge"->{
+    Long after=Recency.bound(a,"modified_after"),before=Recency.bound(a,"modified_before");
+    if(after!=null&&before!=null&&after>=before)throw new IllegalArgumentException("modified_after must be earlier than modified_before");
+    yield search(s,arg(a,"query"),num(a,"top_k",10,1,20),a.path("doc_type").asText(null),a.path("include_superseded").asBoolean(true),a.path("path_prefix").asText(null),
+        after,before,num(a,"recency_half_life_days",Recency.DEFAULT_HALF_LIFE_DAYS,0,Recency.MAX_HALF_LIFE_DAYS));
+   }
    case "get_knowledge_map"->history.knowledgeMap(s,a.path("prefix").asText(null),a.path("doc_type").asText(null),num(a,"max_groups",15,1,50),num(a,"docs_per_group",3,1,10));
    case "get_history"->history.list(s,arg(a,"path"),a);
    case "get_version"->history.get(s,arg(a,"path"),a);
@@ -973,9 +1016,9 @@ final class Knowledge implements AutoCloseable {
   return vector;
  }
  private Object search(String skill,String text,int k)throws Exception{
-  return search(skill,text,k,null,true,null);
+  return search(skill,text,k,null,true,null,null,null,Recency.DEFAULT_HALF_LIFE_DAYS);
  }
- private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix){
+ private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix,Long modifiedAfter,Long modifiedBefore){
   BooleanQuery.Builder b=new BooleanQuery.Builder()
       .add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER)
       .add(new TermQuery(new Term("kind",kind)),BooleanClause.Occur.FILTER);
@@ -986,12 +1029,17 @@ final class Knowledge implements AutoCloseable {
    while(norm.startsWith("/"))norm=norm.substring(1);
    if(!norm.isEmpty())b.add(new PrefixQuery(new Term("source",skill+"/"+norm)),BooleanClause.Occur.FILTER);
   }
+  // after is inclusive, before is exclusive.
+  if(modifiedAfter!=null||modifiedBefore!=null)b.add(LongPoint.newRangeQuery("modified",modifiedAfter==null?Long.MIN_VALUE:modifiedAfter,
+      modifiedBefore==null?Long.MAX_VALUE:modifiedBefore-1),BooleanClause.Occur.FILTER);
   return b.build();
  }
- private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix)throws Exception{
+ private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix,
+                       Long modifiedAfter,Long modifiedBefore,int halfLifeDays)throws Exception{
   float[] vector=queryVector(text);
-  Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix);
-  Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix);
+  Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
+  Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
+  long now=System.currentTimeMillis();
   IndexSearcher s=manager.acquire();
   try{
    int n=Math.min(80,k*4);
@@ -1033,6 +1081,8 @@ final class Knowledge implements AutoCloseable {
      else if(Set.of("book","log","archive").contains(dtype))mult*=0.92;
     }
     if("1".equals(d.get("superseded")))mult*=0.65;
+    var modified=d.getField("modified_ms");
+    if(modified!=null)mult*=Recency.multiplier(modified.numericValue().longValue(),now,halfLifeDays);
     entry.setValue(entry.getValue()*mult);
    }
    List<Map<String,Object>> results=new ArrayList<>();
@@ -1043,6 +1093,7 @@ final class Knowledge implements AutoCloseable {
     item.put("version",d.get("version"));
     item.put("revision",d.getField("revision").numericValue());
     item.put("observed_at",d.get("observed_at"));
+    if(d.getField("modified_ms")!=null)item.put("modified_at",History.instant(d.getField("modified_ms").numericValue().longValue()));
     item.put("offset",d.getField("offset").numericValue());
     item.put("text",d.get("text"));
     item.put("rrf_score",hit.getValue());

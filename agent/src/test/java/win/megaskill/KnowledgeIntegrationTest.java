@@ -104,4 +104,32 @@ class KnowledgeIntegrationTest {
    assertEquals("knowledge/rivers.txt",paths(call(k,"search_knowledge","{\"skill\":\"demo\",\"query\":\"caldera lake\",\"top_k\":1}")).get(0));
   }
  }
+ @Test void modificationDateFiltersAndFreshnessBoost()throws Exception{
+  Path home=Path.of(System.getProperty("megaskill.test.home",temp.resolve("home").toString()));
+  Path root=temp.resolve("lib-dates"),skill=root.resolve("dates");Files.createDirectories(skill.resolve("knowledge"));
+  Files.writeString(skill.resolve("SKILL.md"),"---\nname: dates\ndescription: test\n---\nUse the knowledge folder.\n");
+  // Two near-identical notes: only the modification time differs.
+  Path oldNote=skill.resolve("knowledge/old-volcano.md"),newNote=skill.resolve("knowledge/new-volcano.md");
+  Files.writeString(oldNote,"Volcano monitoring report: tremor and gas emissions at Mount Ruapehu crater lake.");
+  Files.writeString(newNote,"Volcano monitoring report: tremor and gas emissions at Mount Ruapehu crater lake!");
+  long now=System.currentTimeMillis(),day=86_400_000L;
+  Files.setLastModifiedTime(oldNote,java.nio.file.attribute.FileTime.fromMillis(now-400*day));
+  long t0=System.currentTimeMillis();
+  try(Knowledge k=new Knowledge(root,home)){
+   awaitScan(k,t0);
+   String q="{\"skill\":\"dates\",\"path_prefix\":\"knowledge\",\"query\":\"Ruapehu volcano tremor report\"";
+   String since=java.time.Instant.ofEpochMilli(now-30*day).toString().substring(0,10);
+   JsonNode recent=call(k,"search_knowledge",q+",\"modified_after\":\""+since+"\"}");
+   assertEquals(List.of("knowledge/new-volcano.md"),paths(recent));
+   assertTrue(recent.path("results").get(0).path("modified_at").asText().startsWith("20"));
+   JsonNode older=call(k,"search_knowledge",q+",\"modified_before\":\""+since+"\"}");
+   assertEquals(List.of("knowledge/old-volcano.md"),paths(older));
+   // Default freshness boost ranks the recent twin first; with the boost off both remain.
+   JsonNode boosted=call(k,"search_knowledge",q+",\"top_k\":2}");
+   assertEquals("knowledge/new-volcano.md",paths(boosted).get(0));
+   assertEquals(2,paths(call(k,"search_knowledge",q+",\"top_k\":2,\"recency_half_life_days\":0}")).size());
+   assertTrue(call(k,"search_knowledge",q+",\"modified_after\":\"last week\"}").has("error"));
+   assertTrue(call(k,"search_knowledge",q+",\"modified_after\":\"2026-12-02\",\"modified_before\":\"2026-12-01\"}").has("error"));
+  }
+ }
 }
