@@ -18,4 +18,4 @@ For local clients, configure Java as the executable with arguments -jar, the abs
 
 The local Windows workflow and a paired OpenAI MCP client have been exercised. Other host configurations need independent testing; Google OAuth is still in its testing audience. This project is not affiliated with OpenAI, Anthropic or Google.
 
-[Official website](https://megaskill.onmcp.run/guides/mcp-knowledge-base) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Official website](https://megaskill.onmcp.run/guides/mcp-knowledge-base) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md)
