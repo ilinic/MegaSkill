@@ -1,6 +1,6 @@
-# MegaSkill — Open-Source AI Agent Memory, Local RAG & MCP Knowledge Base
+# MegaSkill — One Knowledge Base for Your AI Agents
 
-**Persistent, searchable knowledge for AI agents, coding assistants and research agents — stored on your own computer.**
+**Keep your knowledge. Change your AI. Continue where you left off.**
 
 MegaSkill is an open-source, local-first Model Context Protocol (MCP) server that gives AI agents persistent memory, a shared document knowledge base, and versioned research history across sessions. It automatically indexes Agent Skills and local documents, combines multilingual semantic vector search with full-text BM25 retrieval, and lets authorized agents retrieve and maintain knowledge without loading entire libraries into their context windows.
 
@@ -23,6 +23,10 @@ Agents: follow the [AI installation instructions in AGENTS.md](AGENTS.md#install
 
 ## Why MegaSkill?
 
+Your AI models can change, but your accumulated research, decisions and project knowledge should not disappear with them. MegaSkill gives compatible AI clients a shared, searchable library on your own computer. Five MCP tools cover discovery, search, reading, writing and history, so agents can focus on the task rather than navigating a large tool catalog.
+
+Every new AI write records platform provenance; model and conversation details are retained when supplied. Search and history can filter by platform or model. Declared identity is not independently verified, and missing model information remains unknown.
+
 An ordinary AI skill teaches an agent **how to work**. But as research accumulates, static instructions and supporting documents become increasingly difficult to navigate within a limited model context. Semantic retrieval is not built into the ordinary skill-file format.
 
 MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions in SKILL.md, collect research, manuals, decisions and lessons alongside them, and let your AI retrieve only the evidence relevant to its current task. Authorized agents can contribute new findings instead of starting from scratch in every session.
@@ -41,7 +45,7 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 - **Temporal semantic search:** retrieve the observed state of a knowledge library at a past date, with source revision provenance. A separate historical Lucene index supports date-filtered hybrid search; an exact historical fallback is available. See [scaling and temporal retrieval](docs/SCALING.md).
 - **Research knowledge management:** track hypotheses, experiments, partial results, verified findings, rejected ideas and decisions as explicit versioned events. Agents can link events to document revisions.
 - **Contextual RAG and document cards:** optional local Qwen3/llama.cpp analysis creates concise document summaries, topics, types and bilingual Russian/English search terms per revision. Card embeddings and contextual BM25 improve retrieval while preserving verbatim source excerpts. Search works without the local LLM.
-- **Knowledge map and document organization:** the `get_knowledge_map` MCP tool gives agents a compact hierarchical overview of large libraries. Filter retrieval by document type and path; potentially superseded documents are retained, annotated and down-ranked rather than deleted.
+- **Knowledge map and document organization:** `browse` helps agents navigate skills and documents with pagination. Filter retrieval by document type and path; potentially superseded documents are retained, annotated and down-ranked rather than deleted.
 - **Responsive incremental indexing:** priority queues favor agent writes and recently read files, while background and historical indexing yield to foreground work. Embedded document catalogs support cursor pagination.
 
 - **[Document and idea history](docs/HISTORY.md):** compare revisions, search an earlier snapshot, restore UTF-8 text as a new revision and keep an independent timeline of research decisions. History stays in a local SQLite database. Deleted documents remain accessible to authorized history readers.
@@ -51,7 +55,7 @@ MegaSkill adds a persistent, searchable knowledge layer. Keep your instructions 
 - **Local-first:** original documents and indexes live on your computer; embeddings run on the CPU without a paid vector database or embedding API key.
 - **Automatic indexing:** filesystem watching keeps the library synchronized with additions, edits and deletions.
 - **Reusable across AI clients:** local MCP over stdio or an optional OAuth-enabled Cloudflare gateway for remote MCP clients.
-- **Agent-maintained knowledge:** version-checked creation, editing and deletion of text documents.
+- **Agent-maintained knowledge:** version-checked creation and editing of text documents; deletion and restoration are local administrative actions.
 
 ## Use cases for AI agents
 
@@ -82,7 +86,7 @@ flowchart LR
 
 The gateway routes authorized requests to the local agent; it does not host the document corpus. Retrieved passages travel to the requesting AI, through the gateway for remote clients. Connected local folders and their archived contents are not exposed through the remote gateway. Document history starts with the first observed revision; it cannot reconstruct changes made before indexing.
 
-**Project status:** early working implementation, version 0.1.0. Windows setup, local retrieval and a paired OpenAI MCP client have been exercised; broader interoperability, security and large-library benchmarks remain open. See [verified results and roadmap](docs/ROADMAP.md).
+**Project status:** early working implementation, version 0.1.0. Windows setup, local retrieval and a paired OpenAI MCP client have been exercised; broader interoperability, security and large-library benchmarks remain open. See [MCP v2](docs/MCP-V2.md) for the current interface and upgrade checks.
 
 ## Technical guides
 
@@ -95,10 +99,10 @@ The gateway routes authorized requests to the local agent; it does not host the 
 - [Versioned document history and research idea tracking](docs/HISTORY.md)
 - [Temporal semantic search and large-corpus indexing](docs/SCALING.md)
 - [Connected local folders and optional local LLM analysis](docs/CONNECTED-SOURCES.md)
-- [MegaSkill v2 design: document cards, contextual retrieval and knowledge maps](docs/MEGASKILL_V2_TZ.md)
+- [MCP v2: five tools and revision provenance](docs/MCP-V2.md)
 
 ## Developer handoff
-Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [roadmap/status](docs/ROADMAP.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
+Start with [AGENTS.md](AGENTS.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md) and [MCP v2](docs/MCP-V2.md). They document decisions, code structure, actual deployment and known gaps; no earlier conversation is required.
 
 ## Windows — one-step setup
 Clone this repository and double-click setup.bat, or run this single command from Command Prompt:
@@ -142,7 +146,7 @@ The public catalog contains exactly five tools. The v1 names are no longer expos
 | browse | optional skill, prefix, cursor, limit |
 | search | query; optional skill, at, doc_type, prefix, platform, model, limit |
 | read | skill; optional path (defaults to SKILL.md), revision, offset, limit |
-| write | skill, path, mode, text; expected_version for replace/append; platform unless registered; optional model, conversation_id, conversation_url, agent_id and event |
+| write | skill, path, mode; text for document writes; expected_version for replace/append; platform unless registered; optional model, conversation_id, conversation_url, agent_id and event |
 | history | skill; optional path, idea, cursor, limit, platform, model, from_revision and to_revision |
 
 Use browse, then read to obtain skill instructions. Search returns versioned excerpts; specify at for historical retrieval. Write creates skills by creating SKILL.md; subsequent replace/append operations require the current SHA-256 version. A structured event can be included in the same write or recorded with mode=event against an existing revision. History returns provenance of every revision/event. See [MCP v2 and migration](docs/MCP-V2.md) and [history guide](docs/HISTORY.md).
@@ -151,7 +155,7 @@ Deletion, restoration and diagnostic status are local CLI operations, not public
 
 
 ## Status
-Windows setup, real-model retrieval, file watching and gateway handshake were verified on the owner's PC on 11–12 December 2026. The owner also reported successful remote use from an OpenAI MCP client (see [roadmap](docs/ROADMAP.md)). Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Remaining tray interactions, remote security checks, additional client compatibility and large-library performance require further validation. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
+Windows setup, real-model retrieval, file watching and gateway handshake were verified on the owner's PC on 11–12 December 2026. The owner also reported successful remote use from an OpenAI MCP client. Cloudflare Gateway is deployed at https://megaskill.onmcp.run and Google sign-in has been tested (Google OAuth testing audience). Remaining tray interactions, remote security checks, additional client compatibility and large-library performance require further validation. No repository credentials or private data committed. Read AGENTS.md. License MIT; gateway authentication adapted from ResearchTube.
 
 ## Performance diagnostics
 See [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md). Local serving JVM records bounded asynchronous performance traces, queue/lock waits, retrieval/index phases and detected version conflicts. No document or query content in performance logs.
