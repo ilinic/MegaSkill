@@ -25,13 +25,20 @@ final class Filesafe {
  static void version(Path p,String expected)throws Exception{
   if(expected==null||!expected.matches("[a-f0-9]{64}")||!Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)||!sha(p).equals(expected))throw new IllegalArgumentException("VERSION_CONFLICT: reread document before modifying");
  }
+ static void rollback(Path p,byte[] original,String expected)throws Exception{
+  version(p,expected);
+  if(original==null){Files.delete(p);return;}
+  Path tmp=Files.createTempFile(p.getParent(),".megaskill-",".tmp");
+  try{Files.write(tmp,original);version(p,expected);Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
+  finally{Files.deleteIfExists(tmp);}
+ }
  static void write(Path p,String text,boolean create,String expected)throws Exception{
   if(create&&Files.exists(p,LinkOption.NOFOLLOW_LINKS))throw new IllegalArgumentException("ALREADY_EXISTS");
   if(!create)version(p,expected);
   Files.createDirectories(p.getParent());Path tmp=Files.createTempFile(p.getParent(),".megaskill-",".tmp");
   try{Files.writeString(tmp,text);
    if(create){ // Atomic create without replacement: use hard link if available.
-    try{Files.createLink(p,tmp);}catch(UnsupportedOperationException e){Files.move(tmp,p);}
+    try{Files.createLink(p,tmp);}catch(UnsupportedOperationException|AccessDeniedException e){Files.move(tmp,p);}
    }else{
     // Windows readers/antivirus can temporarily deny an atomic replace. Never fall back to a non-atomic write.
     for(int attempt=0;;attempt++){

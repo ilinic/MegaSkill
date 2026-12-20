@@ -15,7 +15,7 @@ export const guides=[
       ],
       [
         "Retrieve rather than load everything",
-        "Use list_skills to discover available collections, get_skill to retrieve instructions, and search_knowledge with skill=research and a natural-language query. Use read_document for further evidence. Returned paths are relative to the skill, and excerpts include source versions. This is retrieval over a library, not an expansion of the model's context window."
+        "Use browse to discover collections, read to retrieve SKILL.md instructions, and search with skill=research and a natural-language query. Use read for further evidence. Returned paths are relative to the skill, and excerpts include source versions. This is retrieval over a library, not an expansion of the model's context window."
       ],
       [
         "Scale and compatibility",
@@ -57,7 +57,7 @@ export const guides=[
       ],
       [
         "Avoid silent overwrites",
-        "Read the current document and its SHA-256 version before modifying it. For an existing text file, write_document requires expected_version for replacement or append; delete_document also requires the current version. When VERSION_CONFLICT occurs, reread the file, merge the intended change and retry. Never blindly retry a write after an ambiguous timeout."
+        "Read the current document and its SHA-256 version before modifying it. For an existing text file, write requires expected_version for replacement or append and the actual AI platform unless registered. Deletion is a local admin action requiring the current version. When VERSION_CONFLICT occurs, reread the file, merge the intended change and retry. Never blindly retry a write after an ambiguous timeout."
       ],
       [
         "Measure concurrency",
@@ -80,7 +80,7 @@ export const guides=[
       ],
       [
         "A practical MCP workflow",
-        "Start with list_skills and get_skill. Call search_knowledge with the collection name and a natural-language query, then read_document for the relevant source. Use create_skill or write_document for reusable research findings and delete_document only when authorized. get_status reports indexing and diagnostics."
+        "Start with browse and read. Call search with a natural-language query, then read the relevant source. Use write to save findings with platform provenance and history to inspect revisions and decisions. Deletion, restore and status are local admin actions."
       ],
       [
         "Connecting clients",

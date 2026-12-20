@@ -65,7 +65,7 @@ final class Relay implements AutoCloseable {
      try{calls.submit(()->{
       try(var taskTrace=PerfLog.scope(id,client,"remote",name,target)){
        long began=PerfLog.now();PerfLog.event("relay.queue",began-received,0,0,calls.getQueue().size(),calls.getActiveCount(),"started");
-       Object result;try{result=knowledge.callRemote(name,args,writable);}catch(IllegalArgumentException e){result=Map.of("error",e.getMessage());}catch(Exception e){result=Map.of("error","Tool failed: "+e.getClass().getSimpleName());}
+       Object result;try{result=knowledge.callMcp(name,args,writable,true,Provenance.Identity.registered(req.path("platform").asText(null)));}catch(IllegalArgumentException e){result=Map.of("error",e.getMessage());}catch(Exception e){result=Map.of("error","Tool failed: "+e.getClass().getSimpleName());}
        PerfLog.event("request.run",0,PerfLog.elapsed(began),0,calls.getQueue().size(),calls.getActiveCount(),PerfLog.outcome(result));
        reply(ws,id,result);
        PerfLog.event("request.total",began-received,PerfLog.elapsed(began),0,calls.getQueue().size(),calls.getActiveCount(),PerfLog.outcome(result));

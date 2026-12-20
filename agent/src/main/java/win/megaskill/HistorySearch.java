@@ -9,23 +9,32 @@ final class HistorySearch {
     private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{N}]+");
     private static final String SNAPSHOT="""
         WITH selected AS (
-          SELECT d.path,v.id,v.observed,v.version,vc.pos,vc.chunk
+          SELECT d.skill,d.path,v.id,v.observed,v.version,vc.pos,vc.chunk,v.provenance
           FROM documents d JOIN versions v ON v.document=d.id
           JOIN version_chunks vc ON vc.revision=v.id AND vc.original=0
-          WHERE d.skill=? AND v.observed<=? AND v.deleted=0 AND v.id=(
+          WHERE (? IS NULL OR d.skill=?) AND (?=0 OR d.skill NOT LIKE 'folder-%')
+            AND (? IS NULL OR json_extract(v.provenance,'$.platform')=?)
+            AND (? IS NULL OR json_extract(v.provenance,'$.model')=?)
+            AND (? IS NULL OR substr(d.path,1,length(?))=?)
+            AND (? IS NULL OR coalesce((SELECT doc_type FROM document_cards WHERE revision=v.id),heuristic_type(d.path))=?)
+            AND v.observed<=? AND v.deleted=0 AND v.id=(
             SELECT id FROM versions WHERE document=d.id AND observed<=?
             ORDER BY observed DESC,id DESC LIMIT 1
           )
         )
         """;
     private record Key(int revision,int offset) {}
-    private record Hit(Key key,String path,String version,long observed,String text,float score) {}
+    private record Hit(Key key,String skill,String path,String version,long observed,String text,float score) {}
     private static Hit hit(java.sql.ResultSet r,float score) throws Exception {
-        return new Hit(new Key(r.getInt("id"),r.getInt("pos")),r.getString("path"),
+        return new Hit(new Key(r.getInt("id"),r.getInt("pos")),r.getString("skill"),r.getString("path"),
             r.getString("version"),r.getLong("observed"),r.getString("body"),score);
     }
 
-    static Object search(History store,Embedder model,String skill,String query,long at,float[] vector,int k) throws Exception {try(var span=PerfLog.span("history.search.exact");var watch=PerfLog.watch("history.search.exact")){
+    static Object search(History store,Embedder model,String skill,String query,long at,float[] vector,int k) throws Exception {
+        return search(store,model,skill,query,at,vector,k,false,null,null,null,null);
+    }
+    static Object search(History store,Embedder model,String skill,String query,long at,float[] vector,int k,
+                         boolean remote,String platform,String sourceModel,String prefix,String docType) throws Exception {try(var span=PerfLog.span("history.search.exact");var watch=PerfLog.watch("history.search.exact")){
         int window=Math.min(k*4,80);
         Comparator<Hit> order=Comparator.comparingDouble(Hit::score)
             .thenComparingInt(h->h.key.revision).thenComparingInt(h->h.key.offset);
@@ -35,19 +44,22 @@ final class HistorySearch {
             .collect(java.util.stream.Collectors.joining(" OR "));
         // One read snapshot. Cache misses (e.g. a brief intermediate edit) are filled via a separate WAL connection.
         try(var c=store.open();var cache=store.open()){
+            org.sqlite.Function.create(c,"heuristic_type",new org.sqlite.Function(){
+                protected void xFunc()throws java.sql.SQLException{result(History.inferHeuristicType(value_text(0)));}
+            });
             c.setAutoCommit(false);
             if(!terms.isEmpty()) {
                 try(var p=History.sql(c,SNAPSHOT+"""
                     SELECT s.*,terms.body FROM terms JOIN selected s ON s.chunk=terms.rowid
                     WHERE terms MATCH ? ORDER BY rank,s.id DESC,s.pos LIMIT ?
-                    """,skill,at,at,terms,window);var r=p.executeQuery()){
+                    """,skill,skill,remote?1:0,platform,platform,sourceModel,sourceModel,prefix,prefix,prefix,docType,docType,at,at,terms,window);var r=p.executeQuery()){
                     while(r.next()) words.add(hit(r,0));
                 }
             }
             try(var p=History.sql(c,SNAPSHOT+"""
                 SELECT s.*,ch.body,e.vector FROM selected s JOIN chunks ch ON s.chunk=ch.id
                 LEFT JOIN embeddings e ON e.chunk=s.chunk AND e.model=?
-                """,skill,at,at,History.MODEL);var r=p.executeQuery()){
+                """,skill,skill,remote?1:0,platform,platform,sourceModel,sourceModel,prefix,prefix,prefix,docType,docType,at,at,History.MODEL);var r=p.executeQuery()){
                 while(r.next()){
                     byte[] bytes=r.getBytes("vector");
                     float[] value;
@@ -79,9 +91,9 @@ final class HistorySearch {
             }
         }
         var results=hits.values().stream().sorted(Comparator.<Hit>comparingDouble(h->scores.get(h.key)).reversed())
-            .limit(k).map(h->Map.of("path",h.path,"revision",h.key.revision,"version",h.version,
+            .limit(k).map(h->Map.of("skill",h.skill,"path",h.path,"revision",h.key.revision,"version",h.version,
                 "observed_at",History.instant(h.observed),"offset",h.key.offset,"text",h.text,
                 "rrf_score",scores.get(h.key),"matched_by",matches.get(h.key))).toList();
-        return Map.of("skill",skill,"at",History.instant(at),"results",results,"retrieval_mode","exact_history","approximate",false);
+        return Map.of("skill",skill==null?"":skill,"at",History.instant(at),"results",results,"retrieval_mode","exact_history","approximate",false);
     }catch(Exception e){PerfLog.sqlFailure(e);throw e;}}
 }

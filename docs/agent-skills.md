@@ -12,7 +12,7 @@ Install the Windows agent using the repository's setup.bat. Open the knowledge f
 
 ## Retrieve rather than load everything
 
-Use list_skills to discover available collections, get_skill to retrieve instructions, and search_knowledge with skill=research and a natural-language query. Use read_document for further evidence. Returned paths are relative to the skill, and excerpts include source versions. This is retrieval over a library, not an expansion of the model's context window.
+Use browse to discover collections, read to retrieve SKILL.md instructions, and search with skill=research and a natural-language query. Use read for further evidence. Returned paths are relative to the skill, and excerpts include source versions. This is retrieval over a library, not an expansion of the model's context window.
 
 ## Scale and compatibility
 

@@ -14,12 +14,7 @@ class HistoryIntegrationTest {
     @TempDir Path temp;
     static ObjectNode file(){return Main.JSON.createObjectNode().put("skill","lab").put("path","data.md");}
     static JsonNode call(Knowledge k,String tool,JsonNode input)throws Exception{
-        JsonNode request=Main.JSON.readTree("""
-            {"id":1,"method":"tools/call","params":{}}
-            """);
-        ((ObjectNode)request.get("params")).put("name",tool).set("arguments",input);
-        var result=Main.JSON.valueToTree(Main.rpc(request,(name,args)->Main.invoke(k,name,args,true)))
-            .at("/result/structuredContent");
+        var result=Main.JSON.valueToTree(Main.invoke(k,tool,input,true));
         assertFalse(result.has("error"),()->tool+" "+result);
         return result;
     }

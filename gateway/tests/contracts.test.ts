@@ -3,7 +3,7 @@ import Ajv from "ajv";
 import {tools,names} from "../src/catalog";
 import {bearer,digest,secret,origin,readJson,type Env} from "../src/types";
 import {authenticateMcp,authOptions,clearVerifiedTokenCache,MCP_AUTH_SCOPES,MCP_SCOPE,ACCESS_TOKEN_TTL,REFRESH_TOKEN_TTL,type Auth} from "../src/auth";
-import {mcpResponse} from "../src/mcp";
+import {mcpResponse,registeredPlatform} from "../src/mcp";
 
 function fakeJwt(expSec:number):string{
  const enc=(obj:unknown)=>Buffer.from(JSON.stringify(obj)).toString("base64url");
@@ -17,33 +17,32 @@ describe("shared MCP contract",()=>{
   expect(names.size).toBe(tools.length);
   for(const tool of tools)expect(ajv.validateSchema(tool.inputSchema)).toBe(true);
  });
+ it("exposes exactly the five public v2 tools",()=>{
+  expect([...names].sort()).toEqual(["browse","history","read","search","write"]);
+ });
  it("accepts search and rejects additional fields and oversized limits",()=>{
-  expect(validate("search_knowledge",{skill:"robotics",query:"water hydraulics"})).toBe(true);
-  expect(validate("search_knowledge",{skill:"robotics",query:"water",doc_type:"spec",include_superseded:false,path_prefix:"notes/"})).toBe(true);
-  expect(validate("search_knowledge",{skill:"robotics",query:"x",top_k:21})).toBe(false);
-  expect(validate("search_knowledge",{skill:"robotics",query:"x",user_id:"other"})).toBe(false);
-  expect(validate("get_knowledge_map",{skill:"robotics",prefix:"notes",doc_type:"note",max_groups:10,docs_per_group:2})).toBe(true);
-  expect(validate("get_knowledge_map",{skill:"robotics",max_groups:51})).toBe(false);
+  expect(validate("search",{query:"water hydraulics"})).toBe(true);
+  expect(validate("search",{skill:"robotics",query:"water",doc_type:"spec",platform:"chatgpt"})).toBe(true);
+  expect(validate("search",{query:"x",limit:21})).toBe(false);
+  expect(validate("search",{query:"x",user_id:"other"})).toBe(false);
+  expect(validate("browse",{skill:"robotics",prefix:"notes",limit:101})).toBe(false);
  });
- it("requires a revision and current version for restores, and scopes history reads",()=>{
-  const file={skill:"demo",path:"notes.md",revision:1};
-  expect(validate("restore_version",file)).toBe(false);
-  expect(validate("restore_version",{...file,expected_revision:2,expected_version:"a".repeat(64)})).toBe(true);
-  expect(validate("get_version",{...file,limit:24001})).toBe(false);
-  expect(validate("get_history",{path:"notes.md"})).toBe(false);
-  expect(validate("compare_versions",{skill:"demo",path:"notes.md",from_revision:1,to_revision:2})).toBe(true);
-  expect(validate("search_at_date",{skill:"demo",query:"water"})).toBe(false);
-  expect(validate("record_knowledge_event",{skill:"demo",idea:"H",status:"decision",note:"record",expected_version:"new"})).toBe(true);
-  expect(validate("get_knowledge_history",{skill:"demo",mode:"research"})).toBe(true);
- });
- it("checks document mutation options and versions",()=>{
-  expect(validate("delete_document",{skill:"x",path:"notes.md"})).toBe(false);
-  expect(validate("delete_document",{skill:"x",path:"notes.md",expected_version:"a".repeat(64)})).toBe(true);
-  expect(validate("write_document",{skill:"x",path:"notes.md",text:"hi",mode:"bad"})).toBe(false);
+ it("scopes reads, history and structured events",()=>{
+  expect(validate("read",{skill:"demo",path:"notes.md",revision:1,limit:24001})).toBe(false);
+  expect(validate("history",{path:"notes.md"})).toBe(false);
+  expect(validate("history",{skill:"demo",path:"notes.md",from_revision:1,to_revision:2})).toBe(true);
+  expect(validate("write",{skill:"demo",path:"notes.md",mode:"event",event:{idea:"H",status:"decision",note:"record",revision:1,expected_version:"new"}})).toBe(true);
+  expect(validate("write",{skill:"x",path:"notes.md",text:"hi",mode:"bad"})).toBe(false);
+  expect(validate("write",{skill:"x",path:"notes.md",text:"hi",mode:"create",platform:"chatgpt",platform_source:"registered_client"})).toBe(false);
  });
 });
 describe("gateway boundaries",()=>{
  const env={PUBLIC_ORIGIN:"https://example.com",EXTENSION_ORIGINS:"[]",BETTER_AUTH_SECRET:"a".repeat(40)} as Env;
+ it("trusts only an administrator-configured verified OAuth client id",()=>{
+  expect(registeredPlatform({...env,MCP_CLIENT_PLATFORMS:'{"client-a":"chatgpt"}'},"client-a")).toBe("chatgpt");
+  expect(registeredPlatform({...env,MCP_CLIENT_PLATFORMS:'{"client-a":"chatgpt"}'},"client-b")).toBeNull();
+  expect(()=>registeredPlatform({...env,MCP_CLIENT_PLATFORMS:'{"client-a":"legacy_unknown"}'},"client-a")).toThrow();
+ });
  it("allows HTTPS and only explicit loopback HTTP",()=>{
   expect(origin(env)).toBe("https://example.com");
   expect(()=>origin({...env,PUBLIC_ORIGIN:"http://example.com",ALLOW_LOCAL_DEVELOPMENT:"true"})).toThrow();
@@ -135,14 +134,16 @@ describe("gateway boundaries",()=>{
   const token=fakeJwt(exp);
   let verifyCalls=0;
   const dispatched:string[]=[];
+  const platforms:unknown[]=[];
   const mockEnv={
    ...env,
+   MCP_CLIENT_PLATFORMS:'{"client-a":"chatgpt"}',
    AGENT_ROOMS:{
     idFromName:(id:string)=>id as any,
     get:()=>({
      fetch:async(req:Request)=>{
-      const body=await req.json() as {name:string};
-      dispatched.push(body.name);
+      const body=await req.json() as {name:string,platform?:unknown};
+      dispatched.push(body.name);platforms.push(body.platform);
       return Response.json({ok:true,tool:body.name});
      }
     })
@@ -159,8 +160,8 @@ describe("gateway boundaries",()=>{
    }
   };
   const batch=[
-   {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"get_status",arguments:{}}},
-   {jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"list_skills",arguments:{}}}
+   {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"browse",arguments:{}}},
+   {jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"search",arguments:{query:"test"}}}
   ];
   const req=new Request("https://example.com/",{
    method:"POST",
@@ -170,7 +171,8 @@ describe("gateway boundaries",()=>{
   const res=await mcpResponse(req,mockEnv,auth);
   expect(res.status).toBe(200);
   expect(verifyCalls).toBe(1);
-  expect(dispatched.sort()).toEqual(["get_status","list_skills"]);
+  expect(dispatched.sort()).toEqual(["browse","search"]);
+  expect(platforms).toEqual(["chatgpt","chatgpt"]);
   const payload=await res.json() as any[];
   expect(Array.isArray(payload)).toBe(true);
   expect(payload).toHaveLength(2);

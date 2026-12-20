@@ -49,7 +49,7 @@ class CatalogTest {
    try(var c=h.open();var s=c.createStatement()){
     c.setAutoCommit(false);
     s.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<"+n+") INSERT INTO documents(id,skill,path) SELECT n,'large',printf('doc-%09d.md',n) FROM seq");
-    s.execute("INSERT INTO versions(document,version,observed,action,author,restorable,chars,deleted) SELECT id,'test',1,'scan','test',0,0,0 FROM documents");
+    s.execute("INSERT INTO versions(document,version,observed,action,author,restorable,chars,deleted,provenance) SELECT id,'test',1,'scan','test',0,0,0,json_object('platform','filesystem','model','unknown','platform_source','local_operation','model_source','unknown','recorded_at','1970-01-01T00:00:00.001Z') FROM documents");
     c.commit();
    }
    String after=String.format("doc-%09d.md",n-100);

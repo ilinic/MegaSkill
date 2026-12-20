@@ -16,6 +16,7 @@ import java.util.function.LongPredicate;
 import java.io.*;
 import java.util.stream.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.lucene.analysis.CharArraySet;
 import org.apache.lucene.analysis.en.EnglishAnalyzer;
 import org.apache.lucene.analysis.ru.RussianAnalyzer;
@@ -87,6 +88,10 @@ final class Knowledge implements AutoCloseable {
   embeddings=new Embedder(home);
   history=new History(home,this.root,embeddings::tokens);
   history.registerSources(folders.get().sources());
+  for(var pending:history.pendingWrites()){
+   try{recoverPending(pending.skill(),doc(pending.skill(),pending.path()));}
+   catch(Exception blocked){System.err.println("Pending MCP write recovery blocked; inspect history before retrying");}
+  }
   Path ix=home.resolve("indexes").resolve(Filesafe.sha(this.root.toString()+"|"+Embedder.REV+"|chunk-v2"));Files.createDirectories(ix);
   directory=FSDirectory.open(ix);writer=new IndexWriter(directory,new IndexWriterConfig(analyzer).setRAMBufferSizeMB(64));
   manager=new SearcherManager(writer,new SearcherFactory());
@@ -839,7 +844,27 @@ final class Knowledge implements AutoCloseable {
    Filesafe.version(p,hash);
   }else if(restorable && text.startsWith("\uFEFF")) searchable=text.substring(1);
   var attrs=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
-  return history.record(skill,inSkill(relative(p),skill),hash,text,attrs,action,author,restored,restorable,searchable);
+  String path=inSkill(relative(p),skill);
+  if("scan".equals(action)&&Provenance.current()==null){
+   var pending=history.pending(skill,path);
+   if(pending!=null&&hash.equals(pending.hash())){
+    try(var scope=new Provenance.Write(Provenance.fromStored(pending.origin()),pending.event()==null?null:(ObjectNode)Main.JSON.readTree(pending.event()))){
+     return history.record(skill,path,hash,text,attrs,pending.action(),pending.author(),null,restorable,searchable);
+    }
+   }
+   if(pending!=null)history.clearPending(skill,path,pending.hash());
+  }
+  return history.record(skill,path,hash,text,attrs,action,author,restored,restorable,searchable);
+ }
+ private void recoverPending(String skill,Path p)throws Exception{
+  String path=inSkill(relative(p),skill);
+  var pending=history.pending(skill,path);
+  if(pending==null)return;
+  if(!Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)||!pending.hash().equals(Filesafe.sha(p))){
+   history.clearPending(skill,path,pending.hash());return;
+  }
+  String text=archiveText(p);Filesafe.version(p,pending.hash());
+  capture(skill,p,pending.hash(),text,"scan","filesystem",null);
  }
  private void beforeChange(String skill,Path p,String expected)throws Exception{
   Filesafe.version(p,expected);
@@ -853,9 +878,17 @@ final class Knowledge implements AutoCloseable {
   if(!TEXT.contains(ext(p)))throw new IllegalArgumentException("Only UTF-8 text file writes are supported");
   if(text.length()>=MAX_TEXT)throw new IllegalArgumentException("Document too large");
   if(!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text))throw new IllegalArgumentException("Invalid Unicode");
+  if(create&&Files.exists(p,LinkOption.NOFOLLOW_LINKS))throw new IllegalArgumentException("ALREADY_EXISTS");
   if(!create)beforeChange(skill,p,expected);
-  Filesafe.write(p,text,create,expected);
-  String relPath=inSkill(relative(p),skill);
+  String relPath=inSkill(relative(p),skill),targetHash=Filesafe.sha(text);
+  var scope=Provenance.current();
+  byte[] original=scope!=null&&!create?Files.readAllBytes(p):null;
+  if(scope!=null)history.stageWrite(skill,relPath,targetHash,action,author,scope);
+  try{Filesafe.write(p,text,create,expected);}
+  catch(Exception writeError){
+   if(scope!=null&&(writeError instanceof IllegalArgumentException||writeError instanceof FileAlreadyExistsException||!Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)||!targetHash.equals(Filesafe.sha(p))))history.clearPending(skill,relPath,targetHash);
+   throw writeError;
+  }
   String hash;
   try{
    hash=Filesafe.sha(text);
@@ -874,6 +907,14 @@ final class Knowledge implements AutoCloseable {
    return Map.of("skill",skill,"path",relPath,"version",hash,
                  "revision",v.id(),"observed_at",History.instant(v.time()),"index_pending",true);
   }catch(Exception histErr){
+   if(scope!=null){
+    try{
+     if(history.pending(skill,relPath)==null)return Map.of("error","OUTCOME_UNKNOWN: history may have committed; reread document and history before retrying","skill",skill,"path",relPath,"status","OUTCOME_UNKNOWN");
+     Filesafe.rollback(p,original,targetHash);
+     history.clearPending(skill,relPath,targetHash);
+     return Map.of("error","WRITE_ROLLED_BACK: revision/event recording failed; file restored","skill",skill,"path",relPath,"status","WRITE_ROLLED_BACK");
+    }catch(Exception rollbackError){/* keep durable intent for recovery; do not assign a false origin */}
+   }
    try{invalidate(p,IndexQueue.Priority.AGENT_WRITE);}catch(Exception ignored){}
    String diskVersion;
    try{diskVersion=Filesafe.sha(p);if(!hash.equals(diskVersion))throw new IOException("changed");}
@@ -933,6 +974,153 @@ final class Knowledge implements AutoCloseable {
   if(to==from&&from<text.length())to=Math.min(from+2,text.length());
   return Map.of("skill",skill,"path",inSkill(id,skill),"version",hash,"text",text.substring(from,to),"next_offset",to<text.length()?to:-1,"total_chars",text.length());
  }
+
+ /** Only this method is callable from MCP. The older operation names remain internal. */
+ Object callMcp(String name,JsonNode a,boolean writable,boolean remote,Provenance.Identity identity)throws Exception{
+  Main.validatePublic(name,a);
+  String skill=a.path("skill").asText(null);
+  if(remote&&skill!=null&&skill.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("LOCAL_FOLDER_ONLY");
+  if(skill!=null)Filesafe.skill(skill);
+  ObjectNode args=(ObjectNode)a.deepCopy();
+  switch(name){
+   case "browse":{
+    int limit=num(a,"limit",50,1,100);
+    if(skill==null){
+     if(a.has("prefix"))throw new IllegalArgumentException("prefix requires skill");
+     var q=Main.JSON.createObjectNode().put("offset",cursor(a)).put("limit",limit);
+     ObjectNode out=node(call("list_skills",q,writable,remote));
+     return nextCursor(out);
+    }
+    requireSkill(skill);
+    String prefix=a.path("prefix").asText(""),after=a.path("cursor").asText("");
+    List<Map<String,Object>> rows=new ArrayList<>();
+    try(var c=history.open();var q=History.sql(c,"""
+      SELECT l.path,v.id,v.version,v.observed,v.provenance
+      FROM live_catalog l JOIN versions v ON v.id=l.revision
+      WHERE l.skill=? AND l.path>? AND substr(l.path,1,length(?))=? ORDER BY l.path LIMIT ?
+      """,skill,after,prefix,prefix,limit+1);var r=q.executeQuery()){
+     while(r.next())rows.add(Map.of("path",r.getString(1),"revision",r.getInt(2),"version",r.getString(3),
+       "observed_at",History.instant(r.getLong(4)),"provenance",Provenance.decode(r.getString(5),r.getLong(4))));
+    }
+    boolean more=rows.size()>limit;if(more)rows.removeLast();
+    Map<String,Object> out=new LinkedHashMap<>();out.put("skill",skill);out.put("items",rows);out.put("indexing",scanning);
+    out.put("next_cursor",more?rows.getLast().get("path"):null);return out;
+   }
+   case "read":{
+    String path=a.path("path").asText("SKILL.md");args.put("path",path);verifyExactPath(skill,path);
+    if(a.has("revision"))return call("get_version",args,writable,remote);
+    requireSkill(skill);
+    if(skill.startsWith(FolderSettings.PREFIX)&&path.equals("SKILL.md"))return call("get_skill",Main.JSON.createObjectNode().put("skill",skill),writable,remote);
+    synchronized(mutations){
+     recoverPending(skill,doc(skill,path));
+     Map<String,Object> result=new LinkedHashMap<>(read(skill,doc(skill,path),num(a,"offset",0,0,Integer.MAX_VALUE),num(a,"limit",16000,1,24000)));
+     String hash=(String)result.get("version");
+     if(skill.startsWith(FolderSettings.PREFIX)&&history.head(skill,path)==null){
+      var active=folders.get().sources().stream().map(FolderSettings.Source::id).collect(Collectors.toSet());
+      history.adoptExternal(skill,path,doc(skill,path),active);
+     }
+     beforeChange(skill,doc(skill,path),hash);
+     var head=history.head(skill,path);
+     if(head==null||!hash.equals(head.version()))throw new IllegalArgumentException("VERSION_CONFLICT: reread document");
+     result.put("revision",head.id());result.put("provenance",history.provenance(head.id()));return result;
+    }
+   }
+   case "search":{
+    if(skill!=null)requireSkill(skill);
+    int limit=num(a,"limit",10,1,20);
+    boolean filtered=a.has("platform")||a.has("model")||skill==null&&a.has("prefix")||a.has("at")&&(skill==null||a.has("doc_type")||a.has("prefix"));
+    Object result;
+    if(filtered){
+     // Exact snapshot filtering happens before ranking; never filter only the top-k results.
+     for(String key:List.of("modified_after","modified_before","recency_half_life_days","max_per_document","sort","include_superseded"))
+      if(a.has(key))throw new IllegalArgumentException("Option "+key+" requires a skill-scoped current search without provenance filters");
+     long at=a.has("at")?History.cutoff(a):System.currentTimeMillis();
+     String query=arg(a,"query");
+     result=HistorySearch.search(history,embeddings,skill,query,at,queryVector(query),limit,remote,
+       a.path("platform").asText(null),a.path("model").asText(null),a.path("prefix").asText(null),a.path("doc_type").asText(null));
+    }else if(skill==null){
+     Long after=Recency.bound(a,"modified_after"),before=Recency.bound(a,"modified_before");
+     if(after!=null&&before!=null&&after>=before)throw new IllegalArgumentException("modified_after must be earlier than modified_before");
+     result=search(null,arg(a,"query"),limit,a.path("doc_type").asText(null),a.path("include_superseded").asBoolean(true),a.path("prefix").asText(null),
+       after,before,num(a,"recency_half_life_days",Recency.DEFAULT_HALF_LIFE_DAYS,0,Recency.MAX_HALF_LIFE_DAYS),
+       num(a,"max_per_document",DEFAULT_MAX_PER_DOCUMENT,1,20),"modified".equals(a.path("sort").asText("relevance")),remote);
+    }else{
+     args.remove("limit");args.put("top_k",limit);
+     if(args.has("prefix")){args.set("path_prefix",args.remove("prefix"));}
+     result=call(a.has("at")?"search_at_date":"search_knowledge",args,writable,remote);
+    }
+    ObjectNode out=node(result);
+    Set<Integer> revisions=new HashSet<>();for(JsonNode hit:out.path("results"))revisions.add(hit.path("revision").asInt());
+    var origins=history.provenances(revisions);
+    for(JsonNode hit:out.path("results")){
+     ObjectNode item=(ObjectNode)hit;if(!item.has("skill"))item.put("skill",skill);
+     item.set("provenance",Main.JSON.valueToTree(origins.get(item.path("revision").asInt())));
+    }return out;
+   }
+   case "write":{
+    if(!writable)throw new IllegalArgumentException("REMOTE_WRITES_DISABLED");
+    if(skill.startsWith(FolderSettings.PREFIX))throw new IllegalArgumentException("READ_ONLY_FOLDER");
+    String path=arg(a,"path"),mode=arg(a,"mode");doc(skill,path);
+    var origin=Provenance.resolve(a,identity);
+    ObjectNode event=a.has("event")?(ObjectNode)a.get("event").deepCopy():null;
+    String author=origin.agentId()==null?origin.platform():origin.agentId();
+    // Never let the logical author masquerade as the filesystem or local model.
+    if(Set.of("filesystem","local-model").contains(author))author=origin.platform();
+    synchronized(mutations){
+     recoverPending(skill,doc(skill,path));
+     if(mode.equals("event")){
+      if(event==null||!event.has("revision")||a.has("text")||a.has("expected_version"))throw new IllegalArgumentException("event mode requires event.revision and no document text/version");
+      try(var scope=new Provenance.Write(origin,null)){
+       event.put("skill",skill).put("path",path).put("author",author);
+       return call("record_knowledge_event",event,writable,remote);
+      }
+     }
+     if(!a.has("text"))throw new IllegalArgumentException("Missing argument: text");
+     if(!mode.equals("create")&&!a.has("expected_version"))throw new IllegalArgumentException("VERSION_REQUIRED");
+     if(mode.equals("create")&&a.has("expected_version"))throw new IllegalArgumentException("create does not accept expected_version");
+     if(event!=null){if(event.has("revision"))throw new IllegalArgumentException("Combined event uses the new revision");history.checkEvent(skill,event);}
+     try(var scope=new Provenance.Write(origin,event)){
+      var q=Main.JSON.createObjectNode().put("skill",skill).put("text",arg(a,"text")).put("author",author);
+      Object result;
+      if(mode.equals("create")&&path.equals("SKILL.md")&&!visible(doc(skill,path)))result=call("create_skill",q,writable,remote);
+      else {
+       q.put("path",path).put("mode",mode);if(a.has("expected_version"))q.set("expected_version",a.get("expected_version"));
+       result=call("write_document",q,writable,remote);
+      }
+      ObjectNode out=node(result);
+      if(out.has("revision"))out.set("provenance",Main.JSON.valueToTree(history.provenance(out.path("revision").asInt())));
+      if(scope.result!=null&&out.has("revision"))out.set("event",Main.JSON.valueToTree(scope.result));
+      return out;
+     }
+    }
+   }
+   case "history":{
+    requireSkill(skill);
+    String path=a.path("path").asText(null);if(path!=null)verifyExactPath(skill,path);
+    if(a.has("from_revision")||a.has("to_revision")){
+     if(path==null||!a.has("from_revision")||!a.has("to_revision"))throw new IllegalArgumentException("Comparison requires path and both revisions");
+     args.remove(List.of("cursor","platform","model","idea","at","status","query"));
+     return call("compare_versions",args,writable,remote);
+    }
+    args.remove("cursor");args.put("offset",cursor(a));args.put("limit",num(a,"limit",30,1,100));
+    Object result=a.has("idea")||path==null||a.has("status")||a.has("query")?history.events(skill,args):history.list(skill,path,args);
+    return nextCursor(node(result));
+   }
+   default:throw new IllegalArgumentException("Unknown tool");
+  }
+ }
+ private void verifyExactPath(String skill,String path)throws Exception{
+  Path input=doc(skill,path);
+  if(Files.exists(input,LinkOption.NOFOLLOW_LINKS)&&!relative(input.toRealPath()).equals(skill+"/"+path))throw new IllegalArgumentException("Use exact document path returned by browse");
+ }
+ private void requireSkill(String skill)throws Exception{
+  if(skill==null)throw new IllegalArgumentException("Required string: skill");
+  Path sr=skillRoot(skill);
+  if(!skill.startsWith(FolderSettings.PREFIX)&&(!visible(doc(skill,"SKILL.md"))||!sr.toRealPath().getFileName().toString().equals(skill)))throw new IllegalArgumentException("SKILL_NOT_FOUND");
+ }
+ private static ObjectNode node(Object value){return (ObjectNode)Main.JSON.valueToTree(value);}
+ private static ObjectNode nextCursor(ObjectNode out){int next=out.path("next_offset").asInt(-1);if(next<0)out.putNull("next_cursor");else out.put("next_cursor",Integer.toString(next));return out;}
+ private static int cursor(JsonNode a){try{int n=Integer.parseInt(a.path("cursor").asText("0"));if(n<0)throw new NumberFormatException();return n;}catch(NumberFormatException e){throw new IllegalArgumentException("INVALID_CURSOR");}}
  Object call(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,false);}
  Object callRemote(String name,JsonNode a,boolean writable)throws Exception{return call(name,a,writable,true);}
  private Object call(String name,JsonNode a,boolean writable,boolean remote)throws Exception{try(var watch=PerfLog.watch("request."+PerfLog.toolName(name))){
@@ -1036,10 +1224,10 @@ final class Knowledge implements AutoCloseable {
  private Object search(String skill,String text,int k)throws Exception{
   return search(skill,text,k,null,true,null,null,null,Recency.DEFAULT_HALF_LIFE_DAYS,DEFAULT_MAX_PER_DOCUMENT,false);
  }
- private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix,Long modifiedAfter,Long modifiedBefore){
-  BooleanQuery.Builder b=new BooleanQuery.Builder()
-      .add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER)
-      .add(new TermQuery(new Term("kind",kind)),BooleanClause.Occur.FILTER);
+ private static Query buildFilter(String skill,String kind,String docType,boolean includeSuperseded,String pathPrefix,Long modifiedAfter,Long modifiedBefore,boolean remote){
+  BooleanQuery.Builder b=new BooleanQuery.Builder().add(new TermQuery(new Term("kind",kind)),BooleanClause.Occur.FILTER);
+  if(skill!=null)b.add(new TermQuery(new Term("skill",skill)),BooleanClause.Occur.FILTER);
+  else if(remote)b.add(new PrefixQuery(new Term("skill",FolderSettings.PREFIX)),BooleanClause.Occur.MUST_NOT);
   if(docType!=null&&!docType.isBlank())b.add(new TermQuery(new Term("doc_type",docType)),BooleanClause.Occur.FILTER);
   if(!includeSuperseded)b.add(new TermQuery(new Term("superseded","1")),BooleanClause.Occur.MUST_NOT);
   if(pathPrefix!=null&&!pathPrefix.isBlank()){
@@ -1054,9 +1242,13 @@ final class Knowledge implements AutoCloseable {
  }
  private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix,
                        Long modifiedAfter,Long modifiedBefore,int halfLifeDays,int maxPerDocument,boolean newestFirst)throws Exception{
+  return search(skill,text,k,docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore,halfLifeDays,maxPerDocument,newestFirst,false);
+ }
+ private Object search(String skill,String text,int k,String docType,boolean includeSuperseded,String pathPrefix,
+                       Long modifiedAfter,Long modifiedBefore,int halfLifeDays,int maxPerDocument,boolean newestFirst,boolean remote)throws Exception{
   float[] vector=queryVector(text);
-  Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
-  Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore);
+  Query chunkFilter=buildFilter(skill,"chunk",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore,remote);
+  Query cardFilter=buildFilter(skill,"card",docType,includeSuperseded,pathPrefix,modifiedAfter,modifiedBefore,remote);
   long now=System.currentTimeMillis();
   IndexSearcher s=manager.acquire();
   try{
@@ -1123,7 +1315,7 @@ final class Knowledge implements AutoCloseable {
     Document d=loadedDocs.get(hit.getKey());
     if(perDocument.merge(d.get("source"),1,Integer::sum)>maxPerDocument)continue;
     Map<String,Object> item=new LinkedHashMap<>();
-    item.put("path",inSkill(d.get("source"),skill));
+    item.put("skill",d.get("skill"));item.put("path",inSkill(d.get("source"),d.get("skill")));
     item.put("version",d.get("version"));
     item.put("revision",d.getField("revision").numericValue());
     item.put("observed_at",d.get("observed_at"));
@@ -1139,7 +1331,7 @@ final class Knowledge implements AutoCloseable {
    }
    // sort=modified: the relevance-selected results, newest file first (stable for equal or unknown times).
    if(newestFirst)results.sort(Comparator.comparing((Map<String,Object> r)->Objects.toString(r.get("modified_at"),"")).reversed());
-   span.count(results.size());return Map.of("skill",skill,"results",results,"indexing",scanning);
+   span.count(results.size());return Map.of("skill",skill==null?"":skill,"results",results,"indexing",scanning);
    }
   }finally{manager.release(s);}
  }

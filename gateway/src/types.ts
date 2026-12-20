@@ -7,6 +7,7 @@ export interface Env {
   EXTENSION_ORIGINS: string;
   ALLOW_LOCAL_DEVELOPMENT?: string;
   BETTER_AUTH_SECRET: string;
+  MCP_CLIENT_PLATFORMS?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   MICROSOFT_CLIENT_ID?: string;

@@ -8,7 +8,7 @@ The Java agent owns the document index and embedding model. Local MCP clients us
 
 ## A practical MCP workflow
 
-Start with list_skills and get_skill. Call search_knowledge with the collection name and a natural-language query, then read_document for the relevant source. Use create_skill or write_document for reusable research findings and delete_document only when authorized. get_status reports indexing and diagnostics.
+Start with browse and read. Call search with a natural-language query, then read the relevant source. Use write to save findings with platform provenance and history to inspect revisions and decisions. Deletion, restore and status are local admin actions.
 
 ## Connecting clients
 

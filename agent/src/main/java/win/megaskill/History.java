@@ -88,7 +88,7 @@ final class History implements AutoCloseable {
                 """);
             cleanupFalseSuperseded(writer);
         } catch(Exception e) { writer.close(); throw e; }
-        try{Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);clearSupersededByMarked(writer);}catch(Exception e){writer.close();throw e;}
+        try{Provenance.migrate(writer);Catalog.init(writer);externalIdentity=new ExternalIdentity(writer);TemporalStore.init(writer);clearSupersededByMarked(writer);}catch(Exception e){writer.close();throw e;}
     }
 
     /**
@@ -224,7 +224,13 @@ final class History implements AutoCloseable {
         Head prev=head(skill,path);
         boolean deleted=text==null;
         if(deleted && (prev==null || prev.deleted)) return prev;
-        if(!deleted && prev!=null && !prev.deleted && hash.equals(prev.version) && restoredFrom==null) return prev;
+        if(!deleted && prev!=null && !prev.deleted && hash.equals(prev.version) && restoredFrom==null) {
+            if(Provenance.current()==null||"scan".equals(action))return prev;
+            writer.setAutoCommit(false);
+            try{addLinkedEvent(skill,path,prev.id,action,author);clearPendingInTransaction(skill,path,hash,action);writer.commit();}
+            catch(Exception e){writer.rollback();throw e;}finally{writer.setAutoCommit(true);}
+            return prev;
+        }
         if(deleted) hash=Filesafe.sha("deleted\n"+skill+"\n"+path+"\n"+prev.id+"\n"+prev.version);
         long observed=Math.max(System.currentTimeMillis(),prev==null?0:prev.time+1);
         List<Piece> parts=deleted ? List.of() : split(searchable);
@@ -236,22 +242,72 @@ final class History implements AutoCloseable {
             update(writer,"INSERT OR IGNORE INTO documents(skill,path) VALUES(?,?)",skill,path);
             long doc=scalar(writer,"SELECT id FROM documents WHERE skill=? AND path=?",skill,path);
             update(writer,"""
-                INSERT INTO versions(document,version,observed,created,modified,action,author,restored_from,restorable,chars,deleted)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO versions(document,version,observed,created,modified,action,author,restored_from,restorable,chars,deleted,provenance)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 """,doc,hash,observed,attrs==null?null:attrs.creationTime().toMillis(),
                 attrs==null?null:attrs.lastModifiedTime().toMillis(),action,author,restoredFrom,
-                restorable?1:0,deleted?0:text.length(),deleted?1:0);
+                restorable?1:0,deleted?0:text.length(),deleted?1:0,Provenance.revision(action,author).json(observed));
             int revision=Math.toIntExact(scalar(writer,"SELECT last_insert_rowid()"));
             try(var insert=writer.prepareStatement("INSERT OR IGNORE INTO chunks(sha,body) VALUES(?,?)");
                 var link=writer.prepareStatement("INSERT INTO version_chunks VALUES(?,?,(SELECT id FROM chunks WHERE sha=?),?)")) {
                 addParts(insert,link,revision,parts,0);
                 addParts(insert,link,revision,original,1);
             }
+            addLinkedEvent(skill,path,revision,action,author);
+            clearPendingInTransaction(skill,path,hash,action);
             try(var commit=PerfLog.span("sqlite.commit")){writer.commit();}
             return new Head(revision,doc,hash,deleted,observed);
         } catch(Exception e) { PerfLog.sqlFailure(e);try(var rollback=PerfLog.span("sqlite.rollback")){writer.rollback();}throw e; }
         finally { writer.setAutoCommit(true); }}
     }}}
+    record Pending(String skill,String path,String hash,String action,String author,String origin,String event){}
+    void stageWrite(String skill,String path,String hash,String action,String author,Provenance.Write w)throws Exception{
+        synchronized(this){update(writer,"INSERT INTO pending_mcp_writes(skill,path,hash,action,author,origin,event) VALUES(?,?,?,?,?,?,?)",
+          skill,path,hash,action,author,w.origin.json(System.currentTimeMillis()),w.event==null?null:Main.JSON.writeValueAsString(w.event));}
+    }
+    List<Pending> pendingWrites()throws Exception{
+        List<Pending> out=new ArrayList<>();
+        try(var c=open();var p=sql(c,"SELECT * FROM pending_mcp_writes");var r=p.executeQuery()){while(r.next())out.add(new Pending(r.getString("skill"),r.getString("path"),r.getString("hash"),r.getString("action"),r.getString("author"),r.getString("origin"),r.getString("event")));}
+        return out;
+    }
+    Pending pending(String skill,String path)throws Exception{
+        try(var c=open();var p=sql(c,"SELECT * FROM pending_mcp_writes WHERE skill=? AND path=?",skill,path);var r=p.executeQuery()){
+          return r.next()?new Pending(r.getString("skill"),r.getString("path"),r.getString("hash"),r.getString("action"),r.getString("author"),r.getString("origin"),r.getString("event")):null;
+        }
+    }
+    void clearPending(String skill,String path,String hash)throws Exception{
+        synchronized(this){update(writer,"DELETE FROM pending_mcp_writes WHERE skill=? AND path=? AND hash=?",skill,path,hash);}
+    }
+    private void clearPendingInTransaction(String skill,String path,String hash,String action)throws SQLException{
+        if(Provenance.current()!=null&&!"scan".equals(action))update(writer,"DELETE FROM pending_mcp_writes WHERE skill=? AND path=? AND hash=?",skill,path,hash);
+    }
+    private void addLinkedEvent(String skill,String path,int revision,String action,String author)throws Exception {
+        var w=Provenance.current();
+        if(w!=null&&w.event!=null&&!"scan".equals(action)&&!"filesystem".equals(author)){
+            var event=w.event.deepCopy().put("path",path).put("revision",revision);
+            w.result=addEvent(skill,event);
+        }
+    }
+    Map<String,Object> provenance(int revision)throws Exception{
+        try(var c=open();var p=sql(c,"SELECT provenance,observed FROM versions WHERE id=?",revision);var r=p.executeQuery()){
+            if(!r.next())throw new IllegalArgumentException("REVISION_NOT_FOUND");
+            return Provenance.decode(r.getString(1),r.getLong(2));
+        }
+    }
+    Map<Integer,Map<String,Object>> provenances(Set<Integer> revisions)throws Exception{
+        Map<Integer,Map<String,Object>> result=new HashMap<>();
+        if(revisions.isEmpty())return result;
+        try(var c=open();var p=c.prepareStatement("SELECT provenance,observed FROM versions WHERE id=?")){
+            for(int id:revisions){p.setInt(1,id);try(var r=p.executeQuery()){
+                if(!r.next())throw new IllegalArgumentException("REVISION_NOT_FOUND");
+                result.put(id,Provenance.decode(r.getString(1),r.getLong(2)));
+            }}
+        }
+        return result;
+    }
+    private static Map<String,Object> provenance(ResultSet r)throws Exception{
+        return Provenance.decode(r.getString("provenance"),r.getLong("observed"));
+    }
     private static void addParts(PreparedStatement insert, PreparedStatement link, int revision,
                                  List<Piece> pieces,int original) throws SQLException {try(var timing=PerfLog.span("sqlite.chunk.batch")){timing.count(pieces.size());
         for(Piece part:pieces) {
@@ -306,7 +362,7 @@ final class History implements AutoCloseable {
         String page=slice(v.text,offset,a.path("limit").asInt(16000));
         int next=offset+page.length();
         return Map.of("skill",skill,"path",path,"revision",v.id,"version",v.hash,"deleted",v.deleted,
-            "restorable",v.restorable,"text",page,"next_offset",next<v.text.length()?next:-1,"total_chars",v.text.length());
+            "restorable",v.restorable,"text",page,"next_offset",next<v.text.length()?next:-1,"total_chars",v.text.length(),"provenance",provenance(v.id));
     }
 
     Object compare(String skill,String path,JsonNode a) throws Exception {
@@ -324,19 +380,23 @@ final class History implements AutoCloseable {
             Map.entry("to_revision",right.id),Map.entry("from_deleted",left.deleted),Map.entry("to_deleted",right.deleted),
             Map.entry("start_offset",start),Map.entry("removed_chars",removed.length()),Map.entry("added_chars",added.length()),
             Map.entry("removed",slice(removed,0,limit)),Map.entry("added",slice(added,0,limit)),
-            Map.entry("truncated",Math.max(removed.length(),added.length())>limit));
+            Map.entry("truncated",Math.max(removed.length(),added.length())>limit),Map.entry("from_provenance",provenance(left.id)),Map.entry("to_provenance",provenance(right.id)));
     }
 
     Object list(String skill, String path, JsonNode a) throws Exception {
         int offset=a.path("offset").asInt(0),limit=a.path("limit").asInt(30);
         List<Object> items=new ArrayList<>();
         try(var c=open(); var p=sql(c,"""
-            SELECT v.* FROM versions v JOIN documents d ON d.id=v.document
-            WHERE skill=? AND path=? AND observed<=? ORDER BY observed DESC,v.id DESC LIMIT ? OFFSET ?
-            """,skill,path,cutoff(a),limit+1,offset); var r=p.executeQuery()) {
+            SELECT v.*,d.path FROM versions v JOIN documents d ON d.id=v.document
+            WHERE skill=? AND (? IS NULL OR path=?) AND observed<=?
+                AND (? IS NULL OR json_extract(v.provenance,'$.platform')=?)
+                AND (? IS NULL OR json_extract(v.provenance,'$.model')=?)
+                ORDER BY observed DESC,v.id DESC LIMIT ? OFFSET ?
+            """,skill,path,path,cutoff(a),a.path("platform").asText(null),a.path("platform").asText(null),
+            a.path("model").asText(null),a.path("model").asText(null),limit+1,offset); var r=p.executeQuery()) {
             while(r.next()) {
                 Map<String,Object> row=new LinkedHashMap<>();
-                row.put("revision",r.getInt("id"));row.put("version",r.getString("version"));
+                row.put("path",r.getString("path"));row.put("revision",r.getInt("id"));row.put("version",r.getString("version"));row.put("provenance",provenance(r));
                 row.put("observed_at",instant(r.getLong("observed")));
                 if(!r.getBoolean("deleted")) {
                     row.put("created_at",instant(r.getLong("created")));
@@ -349,10 +409,18 @@ final class History implements AutoCloseable {
                 items.add(row);
             }
         }
-        return Map.of("skill",skill,"path",path,"items",items.subList(0,Math.min(items.size(),limit)),
+        return Map.of("skill",skill,"path",path==null?"":path,"items",items.subList(0,Math.min(items.size(),limit)),
             "next_offset",items.size()>limit?offset+limit:-1);
     }
 
+    void checkEvent(String skill,JsonNode event)throws Exception{
+        synchronized(this){
+            String now="new";
+            try(var p=sql(writer,"SELECT version FROM knowledge_events WHERE skill=? AND idea=? ORDER BY id DESC LIMIT 1",skill,event.path("idea").asText());var r=p.executeQuery()){if(r.next())now=r.getString(1);}
+            if(!now.equals(event.path("expected_version").asText()))throw new IllegalArgumentException("VERSION_CONFLICT: reread idea history");
+            if(event.path("idea").asText().isBlank()||event.path("note").asText().isBlank())throw new IllegalArgumentException("Blank event field");
+        }
+    }
     // Event streams survive document edits. Compare-and-swap on the last event prevents lost decisions.
     Object addEvent(String skill,JsonNode a) throws Exception {long waiting=PerfLog.now();synchronized(this){try(var timing=PerfLog.lockSpan("sqlite.addEvent.lock",waiting)){
         String idea=a.get("idea").asText(), status=a.get("status").asText(), note=a.get("note").asText();
@@ -375,9 +443,13 @@ final class History implements AutoCloseable {
             }
         }
         String version=Filesafe.sha(Main.JSON.writeValueAsString(Arrays.asList(skill,idea,previous,now,status,note,author,source)));
-        update(writer,"INSERT INTO knowledge_events(skill,idea,observed,status,note,author,revision,previous,version) VALUES(?,?,?,?,?,?,?,?,?)",
-            skill,idea,now,status,note,author,source,previous,version);
-        return Map.of("skill",skill,"idea",idea,"version",version,"status",status,"observed_at",instant(now));
+        update(writer,"INSERT INTO knowledge_events(skill,idea,observed,status,note,author,revision,previous,version,provenance) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            skill,idea,now,status,note,author,source,previous,version,Provenance.event(author).json(now));
+        Map<String,Object> result=new LinkedHashMap<>();
+        result.put("skill",skill);result.put("idea",idea);result.put("version",version);result.put("status",status);
+        result.put("event_id",scalar(writer,"SELECT last_insert_rowid()"));result.put("observed_at",instant(now));result.put("provenance",Provenance.event(author).at(now));
+        if(source!=null){result.put("revision",source);result.put("path",a.get("path").asText());}
+        return result;
     }}}
 
     Object events(String skill,JsonNode a) throws Exception {
@@ -403,15 +475,22 @@ final class History implements AutoCloseable {
             SELECT e.*,d.path FROM scoped e LEFT JOIN versions v ON e.revision=v.id
             LEFT JOIN documents d ON d.id=v.document
             WHERE (? IS NULL OR e.status=?) AND (? IS NULL OR instr(e.note,?)>0 OR instr(e.idea,?)>0)
+              AND (? IS NULL OR d.path=?)
+              AND (? IS NULL OR json_extract(e.provenance,'$.platform')=?)
+              AND (? IS NULL OR json_extract(e.provenance,'$.model')=?)
             """+filter+" ORDER BY e.id DESC LIMIT ? OFFSET ?",skill,skill,skill,cutoff(a),
             a.path("idea").asText(null),a.path("idea").asText(null),a.path("status").asText(null),a.path("status").asText(null),
-            a.path("query").asText(null),a.path("query").asText(null),a.path("query").asText(null),limit+1,offset);
+            a.path("query").asText(null),a.path("query").asText(null),a.path("query").asText(null),
+            a.path("path").asText(null),a.path("path").asText(null),
+            a.path("platform").asText(null),a.path("platform").asText(null),
+            a.path("model").asText(null),a.path("model").asText(null),limit+1,offset);
             var r=p.executeQuery()){
             while(r.next()) {
                 Map<String,Object> row=new LinkedHashMap<>();
                 for(String field:List.of("idea","status","note","author","version","previous")) row.put(field,r.getString(field));
+                row.put("event_id",r.getLong("id"));
                 if(!skill.equals(r.getString("skill")))row.put("original_skill",r.getString("skill"));
-                row.put("observed_at",instant(r.getLong("observed")));
+                row.put("observed_at",instant(r.getLong("observed")));row.put("provenance",provenance(r));
                 if(r.getObject("verified")!=null) row.put("last_verified_at",instant(r.getLong("verified")));
                 row.put("latest",r.getInt("id")==r.getInt("latest"));
                 if(r.getObject("revision")!=null) {row.put("revision",r.getInt("revision"));row.put("path",r.getString("path"));}

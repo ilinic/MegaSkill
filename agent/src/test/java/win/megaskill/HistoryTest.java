@@ -87,13 +87,13 @@ class HistoryTest {
     }
 
     @Test void structuredEventsLifecycleConflictStatusesAndToolDiscovery()throws Exception {
-        // Verify MCP tools/list exposes all 17 tools including v2 get_knowledge_map & structured events.
+        // Verify MCP tools/list exposes exactly five v2 tools.
         var listResp=node(Main.rpc(Main.JSON.readTree("{\"id\":1,\"method\":\"tools/list\"}"),(n,a)->Map.of()));
         var tools=listResp.path("result").path("tools");
-        assertEquals(17,tools.size());
+        assertEquals(5,tools.size());
         Set<String> toolNames=new HashSet<>();
         tools.forEach(t->toolNames.add(t.path("name").asText()));
-        assertTrue(toolNames.containsAll(List.of("get_history","get_knowledge_history","record_knowledge_event","write_document","get_knowledge_map")));
+        assertEquals(Set.of("browse","search","read","write","history"),toolNames);
 
         // Write document revisions and link structured knowledge events through statuses.
         var r1=add("demo","notes/ideas.md","Hypothesis MS-100: bounded batching avoids drift.");
