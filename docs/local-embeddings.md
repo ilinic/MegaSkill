@@ -18,4 +18,4 @@ A recursive filesystem watcher schedules indexing after edits. A periodic reconc
 
 Start with a small multilingual collection and queries with known relevant sources. Measure recall and latency before increasing corpus size. Use the local diagnostics to distinguish embedding time from search and lock waits. Individual file extraction has safety bounds; large-corpus sharding is not yet implemented.
 
-[Official website](https://megaskill.onmcp.run/guides/local-embeddings) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Official website](https://megaskill.onmcp.run/guides/local-embeddings) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md)
