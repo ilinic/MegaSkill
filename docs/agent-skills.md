@@ -18,4 +18,4 @@ Use browse to discover collections, read to retrieve SKILL.md instructions, and 
 
 There is no artificial total library quota. Storage, CPU, individual file limits and the current Lucene index capacity still matter. Native Agent Skills integration varies by host; MegaSkill exposes a common MCP tool interface rather than promising automatic skill discovery in every client.
 
-[Official website](https://megaskill.onmcp.run/guides/agent-skills) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Official website](https://megaskill.onmcp.run/guides/agent-skills) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md)
