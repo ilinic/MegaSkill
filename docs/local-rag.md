@@ -16,6 +16,6 @@ If you use a cloud language model, the retrieved text may be transmitted to that
 
 ## Cost and limitations
 
-The MIT-licensed local software does not require a paid vector store or embedding API. Hardware, disk space, electricity, model subscriptions and gateway quotas may still incur costs or impose limits. See the architecture and roadmap for individual-document limits and outstanding large-corpus benchmarks.
+The MIT-licensed local software does not require a paid vector store or embedding API. Hardware, disk space, electricity, model subscriptions and gateway quotas may still incur costs or impose limits. See the architecture for individual-document limits and outstanding large-corpus benchmarks.
 
-[Official website](https://megaskill.onmcp.run/guides/local-rag) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Official website](https://megaskill.onmcp.run/guides/local-rag) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md)
