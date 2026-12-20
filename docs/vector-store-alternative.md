@@ -18,4 +18,4 @@ Remote access depends on the local agent being online, and performance depends o
 
 Use a managed service when continuous availability independent of a local PC or managed operations are essential. Consider MegaSkill for locally maintained research libraries, private-by-design document storage and shared agent knowledge with no artificial total corpus quota. It is not a drop-in replacement for every managed vector database API.
 
-[Official website](https://megaskill.onmcp.run/guides/vector-store-alternative) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Official website](https://megaskill.onmcp.run/guides/vector-store-alternative) · [Installation](../README.md) · [Architecture](ARCHITECTURE.md)
