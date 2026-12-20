@@ -1,5 +1,7 @@
 # ТЗ: MegaSkill v2 — локальное векторное хранилище с документной организацией знаний
 
+> Historical design specification, not the current public MCP contract. Tool names and proposed behavior below reflect the earlier design. For the implemented five-tool interface, see [MCP-V2.md](MCP-V2.md).
+
 Статус: утверждено к реализации (14 декабря 2026).
 
 ## 1. Цель и смена парадигмы
